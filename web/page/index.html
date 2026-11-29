@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wing Commander in the browser: wc1-re</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./touch.css">
+<style>
+  /* A cockpit's displays: green on black with amber for what matters, the
+     panels' corners marked like a targeting bracket.  Compact: game files
+     and room on the left, the public lobby beside them, the game below.
+     Flat colours only: no shadows, blurs, filters, gradients or animations.
+     The emulator runs in this page's own thread, and whatever the browser
+     has to paint around the game's picture is time the game does not get. */
+  :root {
+    color-scheme: dark;
+    --bg: #03060a; --line: #1b5a3a; --line2: #123f29; --dark: #020705;
+    --green: #5ef38c; --green2: #2fae62;
+    --amber: #ffcf40; --amber2: #b98a12; --red: #ff5b4d; --blue: #86b9ff;
+    --text: #cfe9d9; --muted: #7aa58b;
+    --mono: ui-monospace, "Cascadia Mono", "SF Mono", "Roboto Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 var(--mono); }
+  main { max-width: 1260px; margin: 0 auto; padding: 8px 12px 24px; }
+  [hidden] { display: none !important; }
+
+  #top { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 4px 2px 8px; margin-bottom: 10px; border-bottom: 1px solid var(--line2); }
+  #top h1 { margin: 0; color: var(--amber); font: italic 800 22px/1 Eurostile, "Bank Gothic", "Segoe UI", system-ui, sans-serif; letter-spacing: .22em; text-transform: uppercase; }
+  #top .sub { color: var(--muted); font-size: 10.5px; letter-spacing: .18em; text-transform: uppercase; }
+  #top #serverTag { color: var(--amber); letter-spacing: .04em; text-transform: none; overflow-wrap: anywhere; }
+  /* (The next step, wherever the page is scrolled to: Fly, or what comes
+     before it.  Left of the lamps.) */
+  #top .acts { margin-left: auto; margin-right: 54px; display: flex; align-items: center; gap: 10px; }
+  #top .acts button { padding: 6px 14px; }
+  /* What came of the button (no open game): shown at once, fading after a while. */
+  #topNote { color: var(--amber); font-size: 11px; opacity: 0; transition: opacity .8s; }
+  #topNote.on { opacity: 1; transition: none; }
+  /* (Three lamps: red, amber, green.) */
+  #top::before, #top::after { content: ""; position: absolute; bottom: 9px; height: 7px; box-sizing: border-box; }
+  #top::before { right: 26px; width: 8px; background: var(--red); }
+  #top::after { right: 2px; width: 20px; border-left: 8px solid var(--amber); border-right: 8px solid var(--green); }
+
+  /* panels */
+  .panel { position: relative; padding: 8px 12px 10px; border: 1px solid var(--line2); background: #06110c; }
+  .panel::before, .panel::after { content: ""; position: absolute; width: 12px; height: 12px; pointer-events: none; }
+  .panel::before { top: -1px; left: -1px; border-top: 2px solid var(--green); border-left: 2px solid var(--green); }
+  .panel::after { bottom: -1px; right: -1px; border-bottom: 2px solid var(--green); border-right: 2px solid var(--green); }
+  h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 7px; font: 700 11px/1.2 var(--mono); letter-spacing: .2em; text-transform: uppercase; color: var(--green); }
+  .head { display: flex; align-items: center; gap: 8px; min-height: 26px; margin-bottom: 7px; }
+  .head h2 { margin: 0; }
+  .head .acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-left: auto; }
+  .head button { padding: 6px 12px; }
+  h2 b { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; background: var(--amber); color: #1a1200; font-weight: 800; letter-spacing: 0;
+    clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px); }
+  #deck { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); grid-template-areas: "source hall" "room hall"; gap: 10px; }
+  #source { grid-area: source; } #hall { grid-area: hall; } #roomPanel { grid-area: room; }
+  #flight, #saves { margin-top: 10px; }
+  @media (max-width: 900px) { #deck { grid-template-columns: minmax(0, 1fr); grid-template-areas: "source" "hall" "room"; } }
+
+  /* controls */
+  button { padding: 7px 12px; border: 1px solid var(--amber2); background: #f0b92c; color: #1c1300; cursor: pointer;
+    font: 700 11px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
+    clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px); }
+  button:hover:not(:disabled) { background: #ffd765; }
+  button.secondary { background: #0a2015; color: var(--green); border-color: var(--green2); }
+  button.secondary:hover:not(:disabled) { background: #113a23; color: #c9ffdc; }
+  /* Fly Alone: there, but quieter than Fly (the user: "a greenish color "Fly Alone" button so it's not as enticing") */
+  button#flySolo { background: #06120b; color: var(--green2); border-color: #1d4d31; }
+  button#flySolo:hover:not(:disabled) { background: #0b2416; color: var(--green); }
+  button:disabled { background: #0a120e; color: #41614f; border-color: #1c3327; cursor: default; }
+  /* On a phone the button to press next pulses, two flat colours in turn (the user, 2026-11-19: "a flashing button
+     for next steps glowing button ... was hard for me to find it otherwise"): Fly Solo at the top, then Fly in the
+     room.  Nothing pulses once the game runs (the page's script takes the class away: the emulator's time), and for
+     a reader who asked for less motion it is the amber button without the pulse. */
+  @keyframes nextStep { 0%, 100% { background-color: #f0b92c; } 50% { background-color: #fff6c8; } }
+  html.phone button.next-step:not(:disabled) { background: #f0b92c; color: #1c1300; border-color: var(--amber2); animation: nextStep 1.2s steps(2, jump-none) infinite; }
+  @media (prefers-reduced-motion: reduce) { html.phone button.next-step:not(:disabled) { animation: none; } }
+  button:focus-visible { border-color: #ffffff; outline: none; }
+  input[type=text], input[type=number], select { height: 26px; padding: 2px 6px; background: var(--dark); color: #dfffe9; border: 1px solid var(--line); border-radius: 0; font: 13px var(--mono); }
+  input::placeholder { color: #3f6b53; }
+  input[type=text]:focus, input[type=number]:focus, select:focus { border-color: var(--green); outline: none; }
+  input:disabled, select:disabled { color: #6b8f7a; border-color: var(--line2); }
+  input[type=checkbox], input[type=range] { accent-color: var(--green2); }
+  code { font-family: var(--mono); color: var(--green); }
+  kbd { padding: 0 4px; background: #0b2417; border: 1px solid var(--line); color: var(--green); font: 11px var(--mono); }
+  .hint { margin: 4px 0 0; color: var(--muted); font: 11.5px/1.45 system-ui, sans-serif; }
+  label.check { display: inline-flex; flex-direction: row; gap: 5px; align-items: center; color: var(--muted); font-size: 11px; letter-spacing: 0; text-transform: none; }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; }
+  summary:hover { color: var(--green); }
+  /* (The rarely used panels' headings on one line; an open one takes the row.) */
+  .details-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin-top: 6px; }
+  .details-row details { margin-top: 0; }
+  .details-row details[open] { flex-basis: 100%; }
+
+  /* game files */
+  /* The box a game file is dropped on (the user, 2026-11-23: "make it more obvious in the web page where to drag and
+     drop the gog file.  Is there a click to browse upload button too"): its title, a Choose file button, what it takes.
+     A file dragged over the page lights it (body.dragfile); dropped anywhere on the page, it is taken as here. */
+  #dropzone { margin-top: 8px; padding: 8px 10px; border: 2px dashed var(--green2); background: #04100a; font: 12px/1.45 system-ui, sans-serif; }
+  #dropzone .dzrow { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; }
+  #dropzone .dztitle { color: var(--amber); font: 700 12px/1.3 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+  #dropzone .dzwhat { margin-top: 5px; color: var(--muted); font-size: 11.5px; }
+  #dropzone input[type=file] { display: none; }
+  #dropzone #gamefileButton { padding: 6px 12px; }
+  #dropzone.over, body.dragfile #dropzone { border-color: var(--amber); background: #1a1405; }
+  #sourceStatus { margin: 6px 0; color: var(--green); font-size: 12px; }
+  #sourceStatus:empty { display: none; }
+  #sourceButtons { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 6px; }
+  #sourceButtons button { padding: 5px 9px; }
+  /* the saved copies, one line: "Saved here: Wing Commander (3.2 MB, forget) · Wing Commander II (12 MB, forget)" */
+  #savedList { color: var(--muted); font: 11.5px/1.45 system-ui, sans-serif; }
+  #demos { margin-top: 8px; }
+  #demos button { padding: 5px 9px; }
+  #demos .lead { color: var(--muted); font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; }
+  #demos .hint { margin: 4px 0 0; }
+  #demos a, #sourceStatus a, #dropzone a { color: var(--amber); }
+  #demos a.dl { padding: 4px 9px; border: 1px solid var(--green2); background: #0a2015; color: var(--green); text-decoration: none; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+  #demos a.dl:hover { background: #113a23; color: #c9ffdc; }
+  #savedList:empty { display: none; }
+  #savedList .saved { white-space: nowrap; cursor: help; }
+  #sourceButtons button.link { padding: 0; border: 0; background: none; color: var(--amber); font: inherit; text-transform: none; letter-spacing: 0; clip-path: none; text-decoration: underline dotted; cursor: pointer; }
+  #sourceButtons button.link:hover:not(:disabled) { color: #ffe07a; }
+  #sourceButtons button.link:disabled { background: none; color: #41614f; }
+  #saveList { margin: 6px 0 0; padding-left: 18px; max-height: 150px; overflow: auto; font-size: 12px; }
+  #saveList button.link { padding: 0; border: 0; background: none; color: var(--amber); font: inherit; text-transform: none; letter-spacing: 0; clip-path: none; text-decoration: underline dotted; cursor: pointer; }
+  #saveList button.link:hover { color: #ffe07a; }
+  #programLabel select { max-width: 100%; }
+  #gameList { display: inline-flex; flex-wrap: wrap; gap: 4px 6px; flex: 1 1 100%; }
+  #sourceButtons #gameList button { padding: 3px 8px; font-size: 10px; }
+  #sourceButtons #gameList button.on { background: var(--green2); color: #03130a; border-color: var(--green); cursor: default; }
+  #demos summary { cursor: pointer; color: var(--muted); font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; }
+  #pickerLabel, #programLabel { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; }
+
+  /* the public lobby */
+  #hall { display: flex; flex-direction: column; min-height: 236px; }
+  #hallState { margin-left: auto; color: var(--amber); font-weight: 400; letter-spacing: 0; text-transform: none; text-align: right; }
+  #hallTop { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+  #hallTop .hint { flex: 1 1 260px; margin: 0; }
+  #hallNeeds { color: var(--amber); }
+  #hallBody { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  #hallRoster { margin-bottom: 5px; color: var(--muted); font-size: 12px; }
+  #hallRoster .pilot { color: var(--text); }
+  #hallRoster .pilot.me { color: var(--blue); }
+  #hall .game { padding: 0 3px; border: 1px solid var(--line); color: var(--green2); font-size: 9px; letter-spacing: .06em; vertical-align: 1px; }
+  #hallChat, #chat { display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--line2); background: var(--dark); }
+  #hallChat { flex: 1; }
+  #hallLog, #chatLog { flex: 1 1 0; overflow: auto; padding: 6px 8px; font-size: 12.5px; overflow-wrap: anywhere; }
+  #hallLog { min-height: 132px; }
+  #hallLog .sys, #chatLog .sys { color: var(--muted); }
+  #hallLog .name, #chatLog .name { color: var(--amber); font-weight: 700; }
+  #hallLog .name.me { color: var(--blue); }
+  #hallLog .age { color: var(--muted); font-size: 11px; }
+  #hallLog a.roomcode { padding: 0 4px; background: var(--amber); color: #1c1300; font-weight: 700; text-decoration: none; cursor: pointer; }
+  #hallLog a.roomcode:hover { background: #ffe07a; }
+  #hallLog a.roomcode.other { background: #5a4a17; color: #dccb8f; }
+  #hallForm, #chatForm { display: flex; gap: 5px; padding: 5px; border-top: 1px solid var(--line2); }
+  #hallForm input, #chatForm input { flex: 1; min-width: 0; }
+  #hallForm button, #chatForm button { padding: 6px 9px; }
+  #hallHint { min-height: 17px; margin-top: 3px; }
+  #hallHint.warn { color: var(--amber); }
+
+  /* the room */
+  #setup { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  /* (each box's name on its left, in one or two small lines: the room's settings on one row) */
+  #setup label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  #setup .tag, #pilotBar .tag { display: flex; flex-direction: column; color: var(--muted); font-size: 8.5px; line-height: 1.15; letter-spacing: .12em; text-transform: uppercase; }
+  /* (one box high: each box's name on its left in two small lines) */
+  #pilotBar { display: flex; flex-wrap: wrap; gap: 3px 16px; align-items: center; margin: 0 0 8px; padding: 3px 10px; border: 1px solid var(--line2); background: #06110c; }
+  #pilotBar label { display: flex; align-items: center; gap: 6px; }
+  #pilotBar input { width: 140px; height: 24px; }
+  #pilotBar input::placeholder { color: #8fc9a6; }
+  /* (a phone in portrait: still one row, sideways if it must; no height spent on a second line) */
+  @media (max-width: 600px) {
+    #pilotBar { flex-wrap: nowrap; overflow-x: auto; gap: 10px; padding: 3px 6px; }
+    #pilotBar input { width: 96px; }
+  }
+  #room { width: 12ch; }
+  #seats { width: 5ch; }
+  #seatsLabel .boxrow { display: flex; align-items: center; gap: 4px; }
+  #seatsLabel .beta { color: var(--amber2); font-size: 8px; letter-spacing: .1em; }
+  #callsign, #firstname, #lastname { width: 11.5ch; }
+  #padSelect { width: 21ch; }
+  #padScanState { align-self: center; color: var(--muted); font-size: 11px; max-width: 40ch; }
+  #padScanState:empty { display: none; }
+  #voice { width: 9.5ch; }
+  #voiceInput { width: 27ch; max-width: 100%; }
+  #voiceInputLabel { max-width: 100%; }
+  #voiceVolume, #gameVolume { width: 84px; }
+  #setup .vol { min-width: 4ch; color: var(--muted); font-size: 11px; }
+  /* (One of the two at a time: in a room there is nothing to join.) */
+  #roomPanel:has(#leave:not([hidden])) #join { display: none; }
+  #voiceState { margin-top: 4px; color: var(--amber); font-size: 11px; }
+  #voiceState:empty { display: none; }
+  /* (Lit, not blinking: it can stay lit through a whole flight.) */
+  #voiceLabel.attention { color: var(--amber); }
+  #voiceLabel.attention select { border-color: var(--amber); outline: 2px solid var(--amber); }
+  #options .row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 6px; }
+  #options label { color: var(--muted); font-size: 11px; }
+  #server { width: 30ch; max-width: 100%; }
+  #padMap { border-collapse: collapse; margin: 8px 0; }
+  #padMap td { padding: 3px 12px 3px 0; vertical-align: middle; }
+  #padMap tr.off td { opacity: .45; }
+  #padMap button { padding: 4px 9px; }
+  #padMap label.check, #padOptions label { color: var(--muted); font-size: 11px; }
+  #padOptions { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; }
+  #lobby { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); grid-template-areas: "mission mission" "roster chat"; gap: 6px 10px;
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line2); }
+  #missionRow { grid-area: mission; display: flex; flex-wrap: wrap; gap: 5px 12px; align-items: center; }
+  #missionRow label { display: flex; gap: 6px; align-items: center; min-width: 0; color: var(--muted); font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; }
+  #missionRow select { min-width: 0; max-width: 100%; }
+  #mission { width: 30ch; }
+  /* As wide as the choice shown where the browser can, else as the widest. */
+  #collisions, #latency { width: auto; field-sizing: content; }
+  #fps { width: 6ch; }
+  /* (One line: the ellipsis cuts it, the tooltip has the rest.) */
+  #missionHint { flex-basis: 100%; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: help; }
+  #missionHint:empty { display: none; }
+  #rosterBox { grid-area: roster; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  #roster { list-style: none; margin: 0; padding: 0; min-height: 56px; border: 1px solid var(--line2); background: var(--dark); }
+  #roster li { display: flex; gap: 7px; align-items: center; padding: 4px 8px; border-bottom: 1px solid #0c2a1b; font-size: 12.5px; }
+  #roster li:last-child { border-bottom: 0; }
+  #roster .dot { flex: none; width: 8px; height: 8px; background: #25382e; transform: rotate(45deg); }
+  #roster .dot.up { background: var(--green); }
+  #roster .dot.down { background: var(--amber); }
+  #roster .who { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #roster .tag { color: var(--muted); font-size: 10px; }
+  #lobbyHint { margin: 0; }
+  #chat { grid-area: chat; }
+  #chatLog { min-height: 118px; max-height: 240px; }
+  @media (max-width: 560px) { #lobby { grid-template-columns: minmax(0, 1fr); grid-template-areas: "mission" "roster" "chat"; } }
+
+  /* the game */
+  #actions { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 8px; }
+  #fly { padding: 9px 18px; font-size: 13px; }
+  #status { color: var(--amber); font-size: 12px; }
+  #stage { display: flex; flex-wrap: wrap; gap: 10px; }
+  /* (640 x 400 whatever the game's mode, and narrower on a narrow screen: the
+     emulator maps the pointer by the canvas's size on the page.) */
+  #screen { position: relative; flex: none; width: min(640px, 100%); }
+  /* (the game's shape: --screen-w / --screen-h, 640 x 400 or TIE Fighter's 640 x 480: web/wc.js, gameLook) */
+  #canvas { display: block; width: 100%; height: auto; aspect-ratio: var(--screen-w, 640) / var(--screen-h, 400); background: black; image-rendering: pixelated; outline: 1px solid var(--line); }
+  /* Cinema: as large as the window allows (its width, or its height when that is too short), centred on the window
+     (main is centred, so centring on #stage is centring on the window) */
+  body.cinema #screen { width: min(calc(100vw - 40px), calc((100vh - 56px) * var(--screen-w, 640) / var(--screen-h, 400)));
+    left: 50%; transform: translateX(-50%); }
+  body.cinema #stage { display: block; }      /* (the log below the picture: beside it, the picture would cover it) */
+  body.cinema #log { margin-top: 10px; }
+  /* (Full screen is #screen's, so the touch controls come along: the picture letterboxed in it, as the emulator
+     expects when it places a finger) */
+  #screen:fullscreen { width: 100vw; height: 100vh; background: black; }
+  #screen:fullscreen #canvas { width: 100%; height: 100%; aspect-ratio: auto; object-fit: contain; outline: none; }
+  /* (a game stretched to its monitor's shape, the registry's `stretch`: the canvas is that shape itself, as large as
+     the screen allows, and the picture fills it; contain would keep the emulator's 640 x 400) */
+  html.stretch #screen:fullscreen #canvas { position: absolute; inset: 0; margin: auto; object-fit: fill;
+    width: min(100vw, calc(100vh * var(--screen-w, 640) / var(--screen-h, 400)));
+    height: min(100vh, calc(100vw * var(--screen-h, 400) / var(--screen-w, 640))); }
+  #log { flex: 1 1 300px; min-height: 160px; max-height: 402px; overflow: auto; padding: 6px 8px; background: #010403; border: 1px solid var(--line2);
+    color: #6fd398; font: 11px/1.35 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  #perf { min-height: 16px; margin-top: 5px; color: var(--muted); font-size: 11px; }
+  #perf .warn { color: var(--amber); }
+  #under { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-top: 4px; }
+  #under .hint { flex: 1 1 420px; margin: 0; }
+  #saveButtons { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  #saveButtons .pick { color: var(--amber); cursor: pointer; text-decoration: underline; }
+  #saveButtons input[type=file] { display: none; }
+  #saveStatus { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <header id="top">
+    <h1>Wing Commander</h1>
+    <span class="sub">wc1-re's port, cooperative in the browser &middot; <a href="https://github.com/neuromancer/wc1-re" target="_blank" rel="noopener">source</a> &middot; <a href="https://fireflyk64.github.io/dosbox/" target="_blank" rel="noopener" title="dosbox3d's page: the DOS games, Wing Commander's too, in DOSBox, in the same lobby">other DOS games</a></span>
+    <span class="sub" id="serverTag" title="This page uses another lobby server than the public one (its address has ?server=, or Options says so): you meet the pilots who use the same" hidden></span>
+    <div class="acts"><span id="topNote" role="status"></span><button type="button" id="topSolo" hidden title="Fly the game picked alone, now: a room of one is made (nobody is told of it, nobody can join) and the game starts">Fly Solo</button><button type="button" id="topAction" disabled title="The next step, wherever the page is scrolled to">Fly</button></div>
+  </header>
+
+  <div id="pilotBar" title="Your name in the lobby and the rooms, and in the games that show one: the one given here until you type your own">
+    <label><span class="tag"><span>Callsign</span><span>(optional)</span></span><input type="text" id="callsign" placeholder="Maverick"></label>
+    <label id="firstnameLabel" title="The games that use a first name (Wing Commander II) take this one; the others leave it"><span class="tag"><span>Chosen</span><span>name</span></span><input type="text" id="firstname" placeholder="Christopher" maxlength="12"></label>
+    <label title="The games that use a surname take this one"><span class="tag"><span>Pilot</span><span>surname</span></span><input type="text" id="lastname" placeholder="Blair"></label>
+  </div>
+
+  <div id="deck">
+    <section id="source" class="panel">
+      <h2><b>1</b> Game</h2>
+      <div id="sourceButtons">
+        <label id="programLabel" hidden title="Every game this page can play; in a room everyone plays the host's">Game <select id="program"></select></label>
+        <button type="button" class="secondary" id="useServer" hidden>Use this server's copy</button>
+        <label id="pickerLabel" hidden>Unknown game; run <select id="exePicker"></select></label>
+        <span id="gameList" title="Every game this page plays together"></span>
+        <span id="savedList"></span>
+      </div>
+      <div id="dropzone" tabindex="-1">
+        <div class="dzrow"><span class="dztitle">Drop your GOG installer or game .zip here</span>
+          <input type="file" id="gamefile" accept=".zip,.exe,application/zip,application/octet-stream">
+          <button type="button" class="secondary" id="gamefileButton" title="Pick the file on your computer: a GOG installer (.exe) as you downloaded it, or a .zip of your game's folder">Choose file&hellip;</button></div>
+        <div class="dzwhat">Wing Commander: GOG's installer (<code>setup_&hellip;.exe</code>) of <b>Wing Commander: 35th Anniversary Edition</b> (the Kilrathi Saga in it) or of <b>Wing Commander - Legacy Edition</b>, as you downloaded it, or a <b>.zip</b> of the game's folder (one with GAMEDAT, and STREAMS for the Kilrathi Saga). Drag it anywhere onto this page, or choose it. Nothing is uploaded: the files are unpacked and kept in this browser only. The game is wc1-re's port of the Kilrathi Saga, in the same rooms as the pilots of the native port and of dosbox3d's DOS game.</div>
+      </div>
+      <div id="sourceStatus">No game files yet.</div>
+      <details id="demos" hidden>
+        <summary>Free games and where to get the full ones</summary>
+        <p class="hint">RetroVega, Raptor, Terminal Velocity and the TIE Fighter demo are free: pick one (the shareware and the demo are fetched then, and kept in this browser); the dim ones need your own files.
+          Exact shareware files (<a href="demos/1rap12.zip">1rap12.zip</a>, <a href="demos/3dtv12.zip">3dtv12.zip</a>).
+          Full games: <a href="https://store.steampowered.com/app/358360/" target="_blank" rel="noopener">Raptor, 1994 Classic Edition</a> (Steam: right-click it in your library, <b>Manage &rsaquo; Browse local files</b>, zip the folder; drop the zip on the box above).
+          <a href="https://www.gog.com/en/game/terminal_velocity_boosted_edition" target="_blank" rel="noopener">Terminal Velocity</a> (GOG: in the Boosted Edition go to "Terminal Velocity Legacy": drop its installer, <b>setup_terminal_velocity_1.2_&hellip;.exe</b>).
+          TIE Fighter demo: get the <a href="https://www.gog.com/en/game/star_wars_tie_fighter_special_edition" target="_blank" rel="noopener">full version</a> (GOG: drop its Collector's CD (1995) installer on the box above).
+          <a href="https://www.gog.com/en/game/star_wars_xwing_special_edition" target="_blank" rel="noopener">X-Wing</a> (GOG: the Collector's CD (1994) of the Special Edition; or your own CD: its image, or a zip of the installed folder with the CD's files in it).
+          <a href="https://www.gog.com/en/game/wing_commander_armada" target="_blank" rel="noopener">Wing Commander: Armada</a> (GOG: drop the offline installer to add Armada and Proving Grounds).</p>
+      </details>
+    </section>
+
+    <section id="hall" class="panel">
+      <h2><b>&#9670;</b> Lobby <span id="hallState"></span></h2>
+      <div id="hallTop">
+        <button type="button" class="secondary" id="hallEnter">Enter the lobby</button>
+        <p class="hint" id="hallNote"><span id="hallNeeds">Pick a game in the Game menu (step 1) to enter: this page connects to the lobby only with a game to fly.</span> The public chat room (<code class="lobbyName">WC-LOBBY</code>; when it is full, <code class="lobbyName" data-n="0">WC-LOBBY0</code>, <code class="lobbyName" data-n="1">WC-LOBBY1</code> and so on) where pilots find somebody to fly with. It links your browser directly with the other pilots in it, as a game does.</p>
+      </div>
+      <div id="hallBody" hidden>
+        <div id="hallRoster"></div>
+        <div id="hallChat">
+          <div id="hallLog"></div>
+          <form id="hallForm">
+            <input type="text" id="hallInput" maxlength="60" autocomplete="off" placeholder="Message; /room is your room code" title="A line for the pilots in the lobby; /room in it is your room's code">
+            <button type="submit" class="secondary">Send</button>
+            <button type="button" class="secondary" id="hallAdvertise" title="Sends your room: its code, its mission and its free seats (the room of step 2 is joined first if you are in none)">Advertise</button>
+            <button type="button" class="secondary" id="hallLeave" title="Leave the lobby; you stay out of it until you enter again">Leave</button>
+          </form>
+        </div>
+        <div class="hint" id="hallHint"></div>
+      </div>
+    </section>
+
+    <section id="roomPanel" class="panel">
+      <div class="head">
+        <h2><b>2</b> Room</h2>
+        <div class="acts">
+          <button type="button" id="join">Host a room</button>
+          <button type="button" class="secondary" id="findRoom">Join open game</button>
+          <button type="button" class="secondary" id="share" hidden title="Copies a link that lands a friend in this room">Copy link</button>
+          <button type="button" class="secondary" id="leave" hidden title="Leave the room. While the game runs, leaving ends it and reloads the page (it asks first)">Leave room</button>
+        </div>
+      </div>
+      <form id="setup">
+        <label title="A room's name. Empty, Host makes one for the game picked (its prefix and four digits, RV-4821). Type a friend's code and press Join to sit down in their room; type one of your own and press Host to make a room of that name"><span class="tag"><span>Room</span><span>code</span></span><input type="text" id="room" placeholder="WC-auto" pattern="[A-Za-z0-9_\-]{4,64}"></label>
+        <button type="submit" class="secondary" id="joinCode" title="Joins the room of the code typed (a friend's, or one said in the lobby): you play its host's game. It makes no room: Host does">Join</button>
+        <label id="seatsLabel" title="The seats of a room you make: 2; 3 (in beta) for a third pilot (Privateer: 32, its rooms open to pilots coming and going; fewer keeps one small); 1 to fly the game alone, as it is, with its own wingman, its own menus and its saved games (only the controller is the page's; no lobby server, nobody else comes in), what a phone or a tablet starts at. Not remembered"><span class="tag">Players</span><span class="boxrow"><input type="number" id="seats" min="1" max="3" step="1" value="2"><small class="beta" id="seatsBeta" hidden>beta</small></span></label>
+        <label><span class="tag">Controller</span><select id="padSelect"><option value="none">Keyboard + mouse</option></select></label>
+        <button type="button" class="secondary" id="padScan" hidden title="For a controller that is not in the list after a press of its buttons: an Xbox 360-style pad (such as a Logitech F310 or F710 with its switch on X), which this browser cannot see on a Mac. The page reads it itself over USB; the browser asks which device first">Scan for joysticks</button>
+        <span id="padScanState" role="status"></span>
+        <label id="tfFlightLabel" hidden title="TIE Fighter's flight (and its 1994 demo's): the arrow keys always steer (Shift for a full turn at once; the keypad's Ins and Del roll). The mouse either points to aim, as in Wing Commander and RetroVega (the middle is still, the further the pointer the faster the turn; a ring shows where it is; the craft turns and climbs without banking, the right button held with the mouse moved across rolls; or with the game's own bank into each turn), or drags to steer as the game itself has it (1994), or steers nothing (the keyboard alone, or a joystick: a controller picked above). F12 in flight switches between the first four. Remembered in this browser"><span class="tag">Flight</span>
+          <select id="tfFlight">
+            <option value="pointer">mouse: point to aim (right button: roll)</option>
+            <option value="pointerbank">mouse: point to aim, banking</option>
+            <option value="drag">mouse: drag to steer (the game's own)</option>
+            <option value="keyboard">keyboard alone</option>
+            <option value="joystick">joystick / gamepad</option>
+          </select></label>
+        <label id="voiceLabel" title="Voice between the players, when everybody in the room has opted in"><span class="tag">Voice</span><select id="voice">
+          <option value="off">Off</option>
+          <option value="listen">Listen only</option>
+          <option value="ptt">Push to talk (hold ` or /)</option>
+          <option value="on">Always on</option>
+        </select></label>
+        <label id="voiceInputLabel"><span class="tag">Microphone</span><select id="voiceInput" title="Choose the microphone used for voice; turn voice on to allow access and see device names">
+          <option value="">System default</option>
+        </select></label>
+        <label id="voiceDuckLabel" title="How loud the game stays while another player's voice comes in: lowered to a third (the default), to a tenth, or left as it is. It comes back up a moment after they stop"><span class="tag"><span>Game</span><span>sound</span></span><select id="voiceDuck">
+          <option value="lower">lowered under voices</option>
+          <option value="lowest">lowered a lot</option>
+          <option value="off">unchanged</option>
+        </select></label>
+        <label id="voiceVolumeLabel" title="How loud the other players' voices are on this page (remembered in this browser). A browser plays a voice at its full loudness at most: to hear them better, lower the game"><span class="tag"><span>Voice</span><span>volume</span></span><input type="range" id="voiceVolume" min="0" max="100" step="5" value="100"><span id="voiceVolumeValue" class="vol"></span></label>
+        <label id="gameVolumeLabel" title="How loud the game is on this page (remembered in this browser); under another player's voice it goes lower still, as Game sound says"><span class="tag"><span>Game</span><span>volume</span></span><input type="range" id="gameVolume" min="0" max="100" step="5" value="100"><span id="gameVolumeValue" class="vol"></span></label>
+      </form>
+      <div id="voiceState" role="status"></div>
+      <div id="voiceInputState" class="hint" hidden></div>
+      <button type="button" id="voiceResume" hidden>Enable voice playback</button>
+      <div class="details-row">
+      <details id="voiceDetails">
+        <summary>Voice diagnostics</summary>
+        <p class="hint">Speak on each computer and compare reports. Input energy checks the microphone; received energy checks incoming sound; playback shows whether the browser started the audio. Reports contain states and counters, not recordings.</p>
+        <button type="button" id="voiceCopy">Copy voice report</button>
+        <pre id="voiceDiagnostics" style="max-height: 20em; overflow: auto; white-space: pre-wrap"></pre>
+      </details>
+      <details id="options">
+        <summary>Options</summary>
+        <div class="row">
+          <label title="The server that introduces the browsers to each other. Should the public one be down, any other lobbylink server will do: everybody who flies together uses the same, and ?server=URL in this page's address sets it too">Lobby server <input type="text" id="server" value=""></label>
+          <label title="The game's text: wc1-re's translations">Language <select id="language"><option value="">English</option><option value="es">Español</option><option value="fr">Français</option><option value="ja">日本語</option></select></label>
+          <label class="check"><input type="checkbox" id="hint" checked> Show the game's hint about chatting with <kbd>0</kbd> or <kbd>Shift</kbd></label>
+          <label class="check"><input type="checkbox" id="relay"> Force TURN relay</label>
+          <label class="check"><input type="checkbox" id="verbose"> Verbose network log</label>
+        </div>
+      </details>
+      <details id="padDetails">
+        <summary>Controller buttons and axes</summary>
+        <p class="hint" id="padHint"></p>
+        <table id="padMap"><tbody id="padRows"></tbody></table>
+        <div id="padOptions">
+          <label>Stick sensitivity <input type="range" id="padSensitivity" min="30" max="100" step="5"> <span id="padSensitivityValue"></span></label>
+          <label title="How far the stick moves from the centre before anything happens. The system zeroes a band of its own before the browser sees the stick (on Linux about an eighth of the travel for most USB sticks; jscal sets it), and this one comes after it">Dead zone <input type="range" id="padDeadzone" min="0" max="40" step="1"> <span id="padDeadzoneValue"></span></label>
+          <label>Afterburner when the trigger is past <input type="range" id="padBurner" min="50" max="100" step="5"> <span id="padBurnerValue"></span></label>
+          <label class="check" title="Half stick asks for a quarter of the full turn instead of half: more of the stick's travel for the slow turns, full stick still the fastest"><input type="checkbox" id="padCurve"> Gentler near the centre</label>
+          <label class="check" title="The crosshair the game steers by with a mouse; a controller moves it too, and it is not drawn in flight unless this is ticked"><input type="checkbox" id="padPointer"> Show the game's crosshair in flight</label>
+          <button type="button" class="secondary" id="padReset">Reset to the gamepad layout</button>
+        </div>
+        <p class="hint">The controller is the game's mouse and keyboard: the sticks steer (left stick turns and pitches, right stick pitches and rolls), the buttons press the game's keys. In menus and the barracks the left stick moves the pointer and the Fire guns button clicks. Each browser window has its own controller, so two windows side by side make a split screen: one controller each, or a controller in one and the keyboard and mouse in the other. In Wing Commander 1 and 2 and Privateer each controller is in the list a second time, "Built in": the game's own joystick, which it reads its own way (both buttons for a missile, button 2 with the stick rolls and changes speed); the game looks for a joystick when it starts, so pick it before the launch. In Privateer a controller that is not built in steers whatever its options screen (Alt+O) says. On a Mac, an Xbox 360-style pad (a Logitech F310, F510 or F710 with its switch on X) is not in the browser's list: Scan for joysticks, next to the controller list, reads it over USB.</p>
+      </details>
+      <label class="check" id="privateLabel" title="Your room is not offered to the pilots in the lobby who press Join open game (nor is the room of a host who ticks it): only its code or its link brings somebody in. Not remembered: off on every visit"><input type="checkbox" id="private"> Private</label>
+      </div>
+      <div id="lobby" hidden>
+        <div id="missionRow">
+          <label title="The mission the host picked for everyone">Mis <select id="mission"></select></label>
+          <label title="The connection: how the host's game and the wingmen's exchange their frames. Low latency (the default): each wingman's game waits for every one of the host's frames, the host runs at most six frames ahead (nearby players); high latency: the wingmen's games pace themselves and take the host's frames as they come, the host runs further ahead (far-away players, a connection with spikes); auto: the host's game measures the connection and switches by itself, which has proved disruptive. The host decides, also while flying; /latency low, /latency high and /latency auto in the chat do the same">Conn
+            <select id="latency" class="terse"><option value="low" data-long="fast (low latency)">fast</option><option value="high" data-long="far away (high latency)">far away</option><option value="auto" data-long="auto (not recommended)">auto</option></select></label>
+          <label id="fpsLabel" hidden title="Frames a second in flight. Wing Commander moves everything a step a frame, so this is the game's speed: 20 is the default, and some missions were made for a slower one. Any whole number from 8 to 60; the host types it before the launch">FPS
+            <input id="fps" type="number" min="8" max="60" step="1" value="20"></label>
+          <label title="Asteroid and mine fields, and whether two wingmen's ships touching costs them anything (their guns, missiles and ramming anything else always count). The host decides, also while flying; /rocks on, /rocks soft, /rocks off and /bumps harmless, /bumps game in the chat do the same">Collide
+            <select id="collisions" class="terse">
+              <option value="on-harmless" data-long="asteroids on, wing bumps harmless">asteroids on, bumps harmless</option>
+              <option value="soft-harmless" data-long="asteroids soft, wing bumps harmless">asteroids soft, bumps harmless</option>
+              <option value="off-harmless" data-long="asteroids off, wing bumps harmless">asteroids off, bumps harmless</option>
+              <option value="on-game" data-long="asteroids on, wing bumps hurt">asteroids on, bumps hurt</option>
+              <option value="soft-game" data-long="asteroids soft, wing bumps hurt">asteroids soft, bumps hurt</option>
+              <option value="off-game" data-long="asteroids off, wing bumps hurt">asteroids off, bumps hurt</option>
+            </select></label>
+          <label id="difficultyLabel" hidden title="How hard the game is: easy, medium or hard. The game's own bunk menu sets the same. In a room the host's counts, also while flying, from the next flight">Difficulty
+            <select id="difficulty"><option value="easy">easy</option><option value="medium">medium</option><option value="hard">hard</option></select></label>
+          <label class="check" id="fullStartLabel" title="Fly opens the game full screen. Each pilot's own choice, kept while this tab is open; the Full screen button beside Fly does it any time, and holding Esc leaves it"><input type="checkbox" id="fullStart" checked> Full screen</label>
+          <label class="check" id="privHiresLabel" hidden title="Privateer at 640 x 400 in flight, each of the game's pixels 2 x 2: the ships from their full art at twice the detail, the lasers sharp, the target box a pixel wide. Your own screen only. The ` key cycles it while you fly: all, the space alone, off (with Voice on push to talk that key talks: Shift+` cycles it then, as it does at any time, and these boxes work while flying too). Ticked unless you untick it (remembered in this browser); unticked, none of it runs. If Privateer ever misbehaves, the page opened with ?privclassic=1 runs it as it was, without this or its speed-ups"><input type="checkbox" id="privHires" checked> High resolution (2x)</label>
+          <label class="check" id="privHiresCockpitLabel" hidden title="With High resolution: the cockpit too, its window's edge smooth, the crosshair, the radar's rings and the other lines one pixel wide. Unticked: only the space (the ships, the lasers, the target box) in high resolution, the cockpit, crosshair and radar the game's own pixels. Remembered in this browser"><input type="checkbox" id="privHiresCockpit" checked> Hi-res cockpit</label>
+          <label class="check" id="armHiresLabel" hidden title="Armada at 640 x 400 in flight: the game draws its own scene at twice the detail (ships, explosions, stars a fine pixel each, ships seen from much farther out), the reticle and the target's box in thin lines, the cockpit and instruments as they are. The game's own frame rate and behaviour are kept. The strategy map one level out: four times as much of the sector at once, every icon at its own size; the mouse wheel steps between the game's own map, one level out and further out still (nine times the game's). Your own screen only. The ` key flips it (or Shift+`, which is the one with Voice on push to talk). Still being worked on, so off unless ticked. Remembered in this browser"><input type="checkbox" id="armHires"> High resolution (2x)</label>
+          <label class="check" id="wcHiresLabel" hidden title="Wing Commander at 640 x 400 in flight, each of the game's pixels 2 x 2: the ships from their own art at twice the detail, the gunsight and the target's box in thin lines, the cockpit's screens in a finer font, the shields' arcs in thin lines. The Secret Missions 2, Wing Commander II and its Special Operations too. Your own screen only. While you fly the ` key cycles it: all, the space alone (the game's own letters), the game's own picture (with Voice on push to talk that key talks: Shift+` cycles it then). Off unless ticked (remembered in this browser); unticked, none of it runs and the game is exactly as it was. Still being worked on"><input type="checkbox" id="wcHires"> High resolution (2x)</label>
+          <label class="check" id="privMouseLabel" hidden title="Privateer's mouse flying (the game's options, Alt+O: MOUSE). Unticked: pushing the mouse up raises the nose, the ship turning toward the pointer both ways. Ticked: the game's own way, the mouse as a flight stick (pushed up, the nose goes down). Works while flying too; remembered in this browser"><input type="checkbox" id="privMouseInvert"> Invert mouse</label>
+          <label id="privFaceLabel" hidden title="Your face on the others' comm screens when you talk (the 0 key), and what the game takes your ship for there. Remembered in this browser; change it before any launch">Face
+            <select id="privFace">
+              <option value="MER_DP:47">Merchant (woman)</option>
+              <option value="MER_DP:14">Merchant (man)</option>
+              <option value="MIL_AA:33">Militia pilot (woman)</option>
+              <option value="MIL_AA:-1">Militia pilot (man)</option>
+              <option value="CON_SA:33">Confed officer (woman)</option>
+              <option value="CON_SA:-1">Confed officer (man)</option>
+              <option value="BOU_AA:33">Hunter (woman)</option>
+              <option value="BOU_AA:-1">Hunter (man)</option>
+            </select></label>
+          <label id="privFFLabel" hidden title="Privateer: whether the pilots' guns and missiles hurt each other's ships. Targeting each other: only when both pilots have the other targeted (T), a fight agreed on; otherwise your shots pass through the other pilot's ship harmlessly. Pilots' ships ramming each other never hurt. The host's choice counts for the whole room. Remembered in this browser">Friendly fire
+            <select id="privFF">
+              <option value="targeted">only when targeting each other</option>
+              <option value="always">always</option>
+              <option value="never">never</option>
+            </select></label>
+          <label id="privCrewLabel" hidden title="Privateer: how the room flies. Own ships: everybody flies their own ship and career, meeting in space. One ship, crewed: the host flies its ship and the others man its turrets (the Orion's and the Centurion's tail turret, the Galaxy's two; up to 6 in the room, those past the turrets as passengers). A gunner keeps its own game, money and bases' screens, lands where the pilot lands, and its Launch takes it to the pilot: into the turret while the pilot flies, else to the pilot's base. The host's choice, before the launch. Remembered in this browser">Ships
+            <select id="privCrew">
+              <option value="own">everyone their own</option>
+              <option value="crew">one ship, crewed</option>
+            </select></label>
+          <label id="tvCraftLabel" hidden title="The craft the host flies as, in the others' games (the host's choice, before a launch): the TV-202, a craft of the game's own, or each level's own craft. A model the game lacks is drawn as the level's own craft">Host's craft
+            <select id="tvCraftHost"><option value="ship.bin">TV-202</option><option value="icebrd.bin">Ymir IceRider</option><option value="snowftr.bin">Ymir SnowScout</option><option value="hawk.bin">Hawk</option><option value="gull1.bin">Gull</option><option value="planet">the level's own craft</option></select></label>
+          <label id="tvCraftGuestLabel" hidden title="The craft every other pilot flies as, in the others' games (the host's choice, before a launch)">Wingmen's craft
+            <select id="tvCraftGuest"><option value="ship.bin">TV-202</option><option value="icebrd.bin">Ymir IceRider</option><option value="snowftr.bin">Ymir SnowScout</option><option value="hawk.bin">Hawk</option><option value="gull1.bin">Gull</option><option value="planet">the level's own craft</option></select></label>
+          <label class="check" id="capHullLabel" hidden title="Capital ships (carriers, destroyers, cruisers, transports, friend and foe) take three times the damage before they are destroyed. The host picks it before the launch"><input type="checkbox" id="capHull"> Capship hull</label>
+          <div class="hint" id="missionHint"></div>
+        </div>
+        <div id="rosterBox">
+          <ul id="roster"></ul>
+          <button type="button" class="secondary" id="advertise" hidden title="Sends this room to the public lobby: its code, its mission and its free seats">Advertise in the lobby</button>
+          <p class="hint" id="lobbyHint">Everyone who opens this page's link lands in this room. The first pilot in is the host and starts the game for everyone.</p>
+        </div>
+        <div id="chat">
+          <div id="chatLog"></div>
+          <form id="chatForm"><input type="text" id="chatInput" placeholder="Say something to your wingmen…" autocomplete="off" maxlength="200"><button type="submit" class="secondary">Send</button></form>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section id="flight" class="panel">
+    <h2><b>3</b> Fly</h2>
+    <div id="actions">
+      <button type="button" id="fly" disabled>Fly</button>
+      <button type="button" class="secondary" id="flySolo" hidden title="Fly the game alone, as it is, with its own wingman: the room becomes a room of one, nobody is told of it in the lobby and nobody can join">Fly Alone</button>
+      <button type="button" class="secondary" id="fullscreen" hidden>Full screen</button>
+      <label class="check" id="cinemaLabel" title="Cinema: the picture as large as this window allows, without full screen (the window's width, or its height when the window is too short). Kept in this browser"><input type="checkbox" id="cinema"> Cinema</label>
+      <span id="status">Load the game files and join a room first.</span>
+    </div>
+    <div id="stage">
+      <div id="screen">
+        <canvas id="canvas" width="640" height="400" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+        <!-- Shared two-handed flight controls (retrovega/web/touch.js). -->
+        <div id="touch" hidden>
+          <div class="touch-tools">
+            <button type="button" class="secondary" id="touchEsc" title="The game's Esc">Esc</button>
+            <button type="button" class="secondary" id="touchKeys" title="Open your keyboard to type to the game">Keys</button>
+          </div>
+          <div class="touch-deck">
+            <div id="touchMovement" hidden>
+              <div id="touchStick" role="group" aria-label="Steering pad: drag to turn, release to fly straight">
+                <span id="touchKnob"></span>
+              </div>
+            </div>
+            <div class="touch-actions">
+              <div id="touchFlight" class="touch-flight" hidden>
+                <button type="button" class="secondary" id="touchAuto" title="Autopilot (A)">Auto</button>
+                <button type="button" class="secondary" id="touchTgt" title="Next target (T)">Target</button>
+                <button type="button" class="secondary" id="touchMissile" title="Fire a missile (Enter)">Missile</button>
+                <button type="button" class="secondary" id="touchBurn" title="Hold for afterburners (Tab)">Boost</button>
+                <button type="button" class="secondary" id="touchSlower" title="Hold to decrease throttle (-)" aria-label="Decrease throttle">Speed −</button>
+                <button type="button" class="secondary" id="touchFaster" title="Hold to increase throttle (+)" aria-label="Increase throttle">Speed +</button>
+                <button type="button" class="secondary" id="touchComm" title="Communications (C); use Keys to pick a digit">Comm</button>
+                <button type="button" class="secondary" id="touchNav" title="Navigation map (N)">Nav</button>
+                <button type="button" class="secondary" id="touchWeapon" title="Cycle weapons (W)">Weapon</button>
+              </div>
+              <button type="button" id="touchFire" title="Hold to fire guns (Space)">Fire</button>
+            </div>
+          </div>
+          <input id="touchType" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+                 enterkeyhint="enter" aria-label="Type to the game">
+        </div>
+      </div>
+      <div id="log"></div>
+    </div>
+    <div id="perf" title="Measured in flight, every two seconds"></div>
+    <div id="freezeBox" class="hint" hidden><b>The game has stopped responding.</b> Please copy this report and send it in:
+      <textarea id="freezeReport" readonly rows="6" style="display:block;width:100%;font:11px monospace"></textarea></div>
+    <div id="under">
+      <button type="button" class="secondary" id="copyLog" title="The log on the right, for a problem report">Copy log</button>
+      <p class="hint">Click the screen to give it the keyboard. <kbd>Caps Lock</kbd> is the game's <kbd>Esc</kbd> (it skips cutscenes), because the browser keeps <kbd>Esc</kbd> for leaving full screen; in Chrome and Edge a short tap of <kbd>Esc</kbd> also reaches the game in full screen, and holding it leaves. Press <kbd>0</kbd> (or tap <kbd>Shift</kbd> on its own) to type a chat message to the other pilots, <kbd>Enter</kbd> sends it; in space <kbd>Enter</kbd> fires missiles. With voice on push to talk, hold <kbd>`</kbd> or <kbd>/</kbd> (or the left stick's button on a controller) to speak (the TIE Fighter games' external view, also on <kbd>/</kbd>, is then <kbd>F3</kbd>); the games' own uses of <kbd>`</kbd> (the high-resolution picture flipped, RetroVega's ships' detail) are <kbd>Shift</kbd>+<kbd>`</kbd> then, which works at any time. <kbd>Ctrl</kbd>+<kbd>F10</kbd> releases the mouse. On a touch screen, use the left <b>TURN</b> pad to steer and the right <b>Fire</b> button to shoot at the same time. Release the pad to fly straight. <b>Auto</b> engages autopilot; the other buttons handle missiles, targets, boost, throttle, comms, navigation and weapons. <b>Keys</b> opens your keyboard. Controls sit below the picture or at its edges in full screen. At the base, tap the picture to walk and use menus.</p>
+      <p class="hint" id="gameKeys" hidden></p>
+    </div>
+    <details id="help">
+      <summary>How a mission goes, and the second player's seat</summary>
+      <p class="hint" id="helpMission">Load the game files (step 1): the help is the game's own.</p>
+    </details>
+  </section>
+
+  <section id="saves" class="panel" hidden>
+    <h2><b>&#9632;</b> Save games</h2>
+    <div id="saveButtons">
+      <button type="button" class="secondary" id="saveDownload">Download save games</button>
+      <label class="pick"><input type="file" id="saveFile" multiple> Restore from a file…</label>
+      <span id="saveStatus"></span>
+    </div>
+    <ul id="saveList" hidden></ul>
+    <p class="hint">Saving in a bunk writes the game's save file, which holds all eight bunks. This browser keeps a copy of it and puts it back the next time you play here; the download is your own backup (several save games come as one zip file, and each is listed above, newest first), and can be restored in another browser: pick the zip, or any of its files.</p>
+  </section>
+</main>
+<script type="module" src="wc.js"></script>
+</body>
+</html>

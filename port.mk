@@ -20,8 +20,8 @@ MODERN_NANOPB_SRCS = \
 	$(WC1_MP)/third_party/nanopb/pb_common.c \
 	$(WC1_MP)/third_party/nanopb/pb_decode.c \
 	$(WC1_MP)/third_party/nanopb/pb_encode.c
-# In the browser (MODERN_WEB=1, wc1-re's make modern-web) dosbox3d's page is
-# the lobby: the game only joins its room (web/lobby.c).
+# In the browser (MODERN_WEB=1, wc1-re's make modern-web) the page (web/page,
+# dosbox3d's) is the lobby: the game only joins its room (web/lobby.c).
 ifeq ($(MODERN_WEB),1)
 MODERN_NET_SRCS := $(filter-out $(WC1_MP)/net/lobby.c,$(MODERN_NET_SRCS)) $(WC1_MP)/web/lobby.c
 endif
