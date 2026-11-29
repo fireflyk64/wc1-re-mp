@@ -20,6 +20,11 @@ MODERN_NANOPB_SRCS = \
 	$(WC1_MP)/third_party/nanopb/pb_common.c \
 	$(WC1_MP)/third_party/nanopb/pb_decode.c \
 	$(WC1_MP)/third_party/nanopb/pb_encode.c
+# In the browser (MODERN_WEB=1, wc1-re's make modern-web) dosbox3d's page is
+# the lobby: the game only joins its room (web/lobby.c).
+ifeq ($(MODERN_WEB),1)
+MODERN_NET_SRCS := $(filter-out $(WC1_MP)/net/lobby.c,$(MODERN_NET_SRCS)) $(WC1_MP)/web/lobby.c
+endif
 MODERN_NET_OBJS = $(patsubst $(WC1_MP)/%.c,$(MODERN_OUT_DIR)/obj/mp/%.o,$(MODERN_NET_SRCS))
 MODERN_NANOPB_OBJS = $(patsubst $(WC1_MP)/%.c,$(MODERN_OUT_DIR)/obj/mp/%.o,$(MODERN_NANOPB_SRCS))
 # wc1-re declares what these define in its src/port/net/net.h and launch.h;
@@ -66,7 +71,14 @@ WCLOBBY_SUBMODULES = $(WC1_MP)/third_party/lobbylink $(WC1_MP)/third_party/libda
 # The static libraries in link order, and what they need from the system.
 WCLOBBY_LINK = $(WCLOBBY_TARGET_DIR)/link-flags
 MODERN_NET_LOBBY_FLAG = $(MODERN_OUT_DIR)/net-lobby.flag
-ifeq ($(MODERN_LOBBY),1)
+ifeq ($(MODERN_WEB),1)
+# The browser's rooms are web/wclobby.js, dosbox3d's wclobby on the page's
+# lobbylink client (Module.P2PGame), which takes the page's own connection.
+MODERN_LOBBY = 1
+MODERN_NET_LIBS = --js-library $(WC1_MP)/web/wclobby.js
+MODERN_NET_LOBBY_OBJS = $(addprefix $(MODERN_OUT_DIR)/obj/mp/,net/transport.o web/lobby.o)
+$(MODERN_NET_LOBBY_OBJS): MODERN_CPPFLAGS += -DSDL_NET_LOBBY=1 -I$(WC1_MP)/wclobby/include
+else ifeq ($(MODERN_LOBBY),1)
 MODERN_NET_LIBS = $$(cat $(WCLOBBY_LINK))
 MODERN_GUI_NET_LIBS = $$(tr ' ' ';' < $(WCLOBBY_LINK))
 MODERN_NET_LOBBY_OBJS = $(addprefix $(MODERN_OUT_DIR)/obj/mp/net/,transport.o lobby.o)
