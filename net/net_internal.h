@@ -165,6 +165,14 @@ void SdlNetMarkPredictedMissile(int slot);
 int SdlNetTakePredictedMissile(int slot);
 int SdlNetIsPredictedMissile(int slot);
 void SdlNetSetHostBodyPilot(int slot);
+void SdlNetQuit(void);
+void SdlNetSendChat(const char *text);
+void SdlNetSetRocks(int mode);
+void SdlNetSetWingBumps(int harmless);
+void SdlNetSetMode(int mode);
+
+/* chat.c */
+void SdlNetNotice(const char *text);
 
 /* hooks.c */
 int SdlNetSpawnAgain(int missionShip, int navPoint);

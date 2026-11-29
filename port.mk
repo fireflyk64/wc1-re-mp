@@ -1,7 +1,8 @@
 # Co-op with dosbox3d's WC1 multiplayer for wc1-re's SDL2 port, as wc1-re's
-# Makefile includes it with WC1_MP set to this directory: the session and its
-# messages, the rooms' libraries, and their checks. The Makefile links
-# MODERN_NET_OBJS, MODERN_NANOPB_OBJS and MODERN_NET_LIBS into the game.
+# Makefile includes it with WC1_MP set to this directory and MODERN_NET=1: the
+# session and its messages, the rooms' libraries, and their checks. The
+# Makefile links MODERN_NET_OBJS, MODERN_NANOPB_OBJS and MODERN_NET_LIBS into
+# the game.
 
 # The session, its messages (nanopb encodes them) and the launcher's options.
 MODERN_NET_SRCS = \
@@ -21,8 +22,8 @@ MODERN_NANOPB_SRCS = \
 	$(WC1_MP)/third_party/nanopb/pb_encode.c
 MODERN_NET_OBJS = $(patsubst $(WC1_MP)/%.c,$(MODERN_OUT_DIR)/obj/mp/%.o,$(MODERN_NET_SRCS))
 MODERN_NANOPB_OBJS = $(patsubst $(WC1_MP)/%.c,$(MODERN_OUT_DIR)/obj/mp/%.o,$(MODERN_NANOPB_SRCS))
-# The original files reach the session through net/net.h, the launcher its
-# options through net/launch.h.
+# wc1-re declares what these define in its src/port/net/net.h and launch.h;
+# their includes of the files here find them on this path.
 MODERN_CPPFLAGS += -I$(WC1_MP)
 MODERN_GUI_SRCS += $(wildcard $(WC1_MP)/launcher/*)
 ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))

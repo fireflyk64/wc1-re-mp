@@ -12,7 +12,7 @@ BSD 2-Clause (`LICENSE`), so the code can be reused under other licenses, wc1-re
 
 | Directory | What it is |
 | --- | --- |
-| `net/` | The port's co-op session, a host or a wingman following dosbox3d's WC1 layer step by step: the handshake, briefing, start state, frame exchange, shared endings and score (`session.c`); who decides what (`hooks.c`: the host owns the NPCs, each human their own ship's damage); the other side's events played into the game (`replay.c`); the game's structs as the messages (`wire.c`); TCP and rooms (`transport.c`, `link.c`); the page's lobby inside a room (`lobby.c`); the chat line (`chat.c`); the launcher's and command line's co-op choices (`launch.c`). `net.h` is what the game's original files call. |
+| `net/` | The port's co-op session, a host or a wingman following dosbox3d's WC1 layer step by step: the handshake, briefing, start state, frame exchange, shared endings and score (`session.c`); who decides what (`hooks.c`: the host owns the NPCs, each human their own ship's damage); the other side's events played into the game (`replay.c`); the game's structs as the messages (`wire.c`); TCP and rooms (`transport.c`, `link.c`); the page's lobby inside a room (`lobby.c`); the chat line (`chat.c`); the launcher's and command line's co-op choices (`launch.c`). They define what wc1-re declares in `src/port/net/net.h` and `launch.h`, the calls of its original files and its launcher. |
 | `net/wc1.proto`, `wc1.pb.*` | The WC1 part of dosbox3d's `src/wc.proto`, and the C that nanopb generates from it (`make net-proto` in wc1-re). |
 | `wclobby/` | The room library: dosbox3d's wclobby C API (`include/wclobby.h`) in C++, on lobbylink's C++ client and libdatachannel. Rooms (`room.cpp`), the browser pages' public lobby (`hall.cpp`) and its chat rules (`chatfilter.cpp`). A CMake project of its own, with nothing of wc1-re's in it. |
 | `launcher/` | The Multiplayer tab of wc1-re's Slint launcher: its layout and state (`multiplayer.slint`, the `Multiplayer` global) and its C++ (`multiplayer.cpp`). |
@@ -24,11 +24,11 @@ BSD 2-Clause (`LICENSE`), so the code can be reused under other licenses, wc1-re
 
 ```sh
 git submodule update --init --recursive
-make modern-gui
+make modern-gui MODERN_NET=1
 ```
 
-- **The build:** wc1-re's `Makefile` includes `port.mk`, which compiles `net/` with the game and builds the room libraries with CMake. Without CMake, or with `MODERN_LOBBY=0`, the port has TCP games only.
-- **The launcher:** wc1-re's `launcher.slint` imports `launcher/multiplayer.slint`, and its CMake compiles `launcher/multiplayer.cpp`. The tab's text is translated in the launcher's catalogs (`translations/*/LC_MESSAGES/launcher.po` in wc1-re), in the context `LauncherWindow`.
+- **The build:** with `MODERN_NET=1`, as its releases build, wc1-re's `Makefile` includes `port.mk`, which compiles `net/` with the game and builds the room libraries with CMake. Without CMake, or with `MODERN_LOBBY=0`, the port has TCP games only. Without `MODERN_NET=1`, wc1-re links its `src/port/net/none.c` instead and needs nothing from here.
+- **The launcher:** wc1-re's `launcher.slint` imports `launcher/multiplayer.slint`, and its CMake compiles `launcher/multiplayer.cpp`; without `MODERN_NET=1`, the launcher has no Multiplayer tab. The tab's text is translated in the launcher's catalogs (`translations/*/LC_MESSAGES/launcher.po` in wc1-re), in the context `LauncherWindow`.
 - **Checks:** `make check-net` in wc1-re runs the codec and chat-rule tests. `tests/crossplay.sh port-host|page-host` flies a mission with the live page; it needs the GOG installer and Playwright.
 
 ## The libraries

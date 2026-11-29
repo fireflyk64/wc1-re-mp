@@ -5,7 +5,8 @@
 #   tests/crossplay.sh port-host [SECONDS]   the port hosts, the page joins
 #   tests/crossplay.sh page-host [SECONDS]   the page hosts, the port joins
 #
-# Needs a build with rooms (make modern, with CMake), Google Chrome, and:
+# Needs a build with rooms (make modern MODERN_NET=1, with CMake), Google
+# Chrome, and:
 #   GAME_FILE       the GOG installer of Wing Commander, which the page unpacks
 #   PLAYWRIGHT_DIR  a folder whose node_modules has playwright
 # Optional: PAGE (the page, https://fireflyk64.github.io/dosbox/), WCLOBBY (the
