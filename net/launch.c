@@ -3,6 +3,7 @@
 #include "net/launch.h"
 
 #include "launcher/launcher_api.h"
+#include "platform/options.h"
 
 #include <SDL.h>
 
@@ -106,7 +107,7 @@ int SdlNetApplyLauncherOptions(const SdlLauncherOptions *options)
 {
     int chosen;
 
-    chosen = (options->explicitOptions & SDL_LAUNCHER_EXPLICIT_NET_MODE) ||
+    chosen = SdlOptionGiven(options, SDL_OPTION_FIELD(netMode)) ||
         (options->netMode != SDL_LAUNCHER_NET_ALONE && !SdlNetVariableSet("WCROOM") &&
          !SdlNetVariableSet("WCHOST") && !SdlNetVariableSet("WCNET") &&
          !SdlNetVariableSet("WCPORT"));
@@ -126,7 +127,7 @@ int SdlNetApplyLauncherOptions(const SdlLauncherOptions *options)
         if (!SdlSetNetVariable("SERIES", series) || !SdlSetNetVariable("MIS", mission))
             return 0;
     }
-    if ((options->explicitOptions & SDL_LAUNCHER_EXPLICIT_NET_CALLSIGN) ||
+    if (SdlOptionGiven(options, SDL_OPTION_FIELD(netCallsign)) ||
         (options->netMode != SDL_LAUNCHER_NET_ALONE && options->netCallsign[0] != '\0' &&
          !SdlNetVariableSet("WCCALLSIGN")))
         return SdlSetNetVariable("WCCALLSIGN", options->netCallsign);
@@ -141,8 +142,8 @@ int SdlNetLauncherArgument(const char *argument, SdlLauncherOptions *options)
             return -1;
         }
         options->netMode = SDL_LAUNCHER_NET_ROOM;
-        options->explicitOptions |= SDL_LAUNCHER_EXPLICIT_NET_MODE |
-            SDL_LAUNCHER_EXPLICIT_NET_WHERE;
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netMode));
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netWhere));
     } else if (strncmp(argument, "--join=", 7) == 0) {
         char host[SDL_LAUNCHER_NET_WHERE_CAPACITY];
         char port[8];
@@ -154,18 +155,18 @@ int SdlNetLauncherArgument(const char *argument, SdlLauncherOptions *options)
             return -1;
         }
         options->netMode = SDL_LAUNCHER_NET_JOIN;
-        options->explicitOptions |= SDL_LAUNCHER_EXPLICIT_NET_MODE |
-            SDL_LAUNCHER_EXPLICIT_NET_WHERE;
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netMode));
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netWhere));
     } else if (strcmp(argument, "--host-game") == 0) {
         options->netMode = SDL_LAUNCHER_NET_HOST;
-        options->explicitOptions |= SDL_LAUNCHER_EXPLICIT_NET_MODE;
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netMode));
     } else if (strncmp(argument, "--callsign=", 11) == 0) {
         if (!SdlCopyNetArgument(argument + 11, options->netCallsign,
                                 sizeof(options->netCallsign))) {
             fprintf(stderr, "Invalid callsign: %s (up to 13 characters)\n", argument + 11);
             return -1;
         }
-        options->explicitOptions |= SDL_LAUNCHER_EXPLICIT_NET_CALLSIGN;
+        SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netCallsign));
     } else {
         return 0;
     }
