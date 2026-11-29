@@ -13,7 +13,11 @@ keeping copies of its own:
   C++ on lobbylink's C++ client;
 - tests/wc1_vectors.h: libprotobuf's encoding (protoc's, against the full
   wc.proto, and against it with its repeated numbers packed) of each message
-  in tests/wc1_samples.txt.
+  in tests/wc1_samples.txt;
+- web/wclobby.js: wclobby's C API in JavaScript (src/wclobby_web.js), for
+  the port built for the browser;
+- web/page/: the browser page, dosbox3d's page cut to wc1-re's port
+  (bin/page.py has what is copied and what is changed).
 
 The files are read from the git objects at the given ref, so a dirty
 checkout does not matter. With --check nothing is written and the exit
@@ -29,6 +33,9 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import page  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 PROTO_OUT = ROOT / "net/wc1.proto"
@@ -257,8 +264,12 @@ def main():
     wclobby = archive(repo, commit, ["wclobby/include/" + f for f in WCLOBBY_FILES])
     wanted.update(tree(wclobby, "wclobby/include/", WCLOBBY_OUT, {}))
 
+    # The browser's: the rooms' library, and the page.
+    for rel, data in page.page_files(lambda path: git(repo, "show", f"{commit}:{path}").decode()).items():
+        wanted[ROOT / rel] = data
+
     stale = []
-    for out_dir in (WCLOBBY_OUT,):
+    for out_dir in (WCLOBBY_OUT, ROOT / "web/page"):
         if out_dir.exists():
             stale += [p for p in out_dir.rglob("*") if p.is_file() and p not in wanted]
     changed = [p for p, data in sorted(wanted.items())
