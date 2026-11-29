@@ -1,0 +1,49 @@
+# wc1-re-mp
+
+Co-op multiplayer for [wc1-re](https://github.com/neuromancer/wc1-re)'s SDL2 port of Wing Commander, on the protocol of [dosbox3d](https://github.com/fireflyk64/dosbox3d)'s Wing Commander multiplayer. With it, the SDL2 port, a native DOSBox and the [browser version](https://fireflyk64.github.io/dosbox/) can fly one mission together, in any mix: over TCP, or in lobbylink's WebRTC rooms, which are the browser's only way to play.
+
+wc1-re takes this repository as a submodule, `third_party/wc1-re-mp`, so the port's multiplayer lives here and wc1-re keeps only the calls into it.
+
+## License
+
+BSD 2-Clause (`LICENSE`), so the code can be reused under other licenses, wc1-re's GPL 3 among them. The libraries under `third_party/` are submodules under their own licenses: see the table below.
+
+## What is here
+
+| Directory | What it is |
+| --- | --- |
+| `net/` | The port's co-op session, a host or a wingman following dosbox3d's WC1 layer step by step: the handshake, briefing, start state, frame exchange, shared endings and score (`session.c`); who decides what (`hooks.c`: the host owns the NPCs, each human their own ship's damage); the other side's events played into the game (`replay.c`); the game's structs as the messages (`wire.c`); TCP and rooms (`transport.c`, `link.c`); the page's lobby inside a room (`lobby.c`); the chat line (`chat.c`); the launcher's and command line's co-op choices (`launch.c`). `net.h` is what the game's original files call. |
+| `net/wc1.proto`, `wc1.pb.*` | The WC1 part of dosbox3d's `src/wc.proto`, and the C that nanopb generates from it (`make net-proto` in wc1-re). |
+| `wclobby/` | The room library: dosbox3d's wclobby C API (`include/wclobby.h`) in C++, on lobbylink's C++ client and libdatachannel. Rooms (`room.cpp`), the browser pages' public lobby (`hall.cpp`) and its chat rules (`chatfilter.cpp`). A CMake project of its own, with nothing of wc1-re's in it. |
+| `launcher/` | The Multiplayer tab of wc1-re's Slint launcher: its layout and state (`multiplayer.slint`, the `Multiplayer` global) and its C++ (`multiplayer.cpp`). |
+| `tests/` | The codec against libprotobuf's bytes (`codec_test.c`, with dosbox3d's encodings in `wc1_vectors.h`), the chat rules (`chatfilter_test.cpp`), and a cross-play run with the live browser page (`crossplay.sh`). |
+| `bin/sync-wcnet.py` | Copies `wc1.proto`, `wclobby.h` and the test vectors from a dosbox3d checkout; `--check` reports differences. |
+| `port.mk` | The rules wc1-re's Makefile includes. |
+
+## In wc1-re
+
+```sh
+git submodule update --init --recursive
+make modern-gui
+```
+
+- **The build:** wc1-re's `Makefile` includes `port.mk`, which compiles `net/` with the game and builds the room libraries with CMake. Without CMake, or with `MODERN_LOBBY=0`, the port has TCP games only.
+- **The launcher:** wc1-re's `launcher.slint` imports `launcher/multiplayer.slint`, and its CMake compiles `launcher/multiplayer.cpp`. The tab's text is translated in the launcher's catalogs (`translations/*/LC_MESSAGES/launcher.po` in wc1-re), in the context `LauncherWindow`.
+- **Checks:** `make check-net` in wc1-re runs the codec and chat-rule tests. `tests/crossplay.sh port-host|page-host` flies a mission with the live page; it needs the GOG installer and Playwright.
+
+## The libraries
+
+| Submodule | Pinned to | License |
+| --- | --- | --- |
+| `lobbylink` | [danielrh/lobbylink](https://github.com/danielrh/lobbylink) 0d7ad1a, master | BSD 2-Clause; its nlohmann/json MIT |
+| `libdatachannel` | [fireflyk64/libdatachannel](https://github.com/fireflyk64/libdatachannel/commits/wc1) 72d44ff: master 9e42762 and a commit that verifies WebSocket certificates on Windows when roots are given | MPL 2.0; usrsctp BSD 3-Clause; plog MIT |
+| `mbedtls` | [fireflyk64/mbedtls](https://github.com/fireflyk64/mbedtls/commits/wc1-4.3.0) 471d8a0: the Mbed TLS 4.3.0 release archive, unpacked | Apache 2.0 or GPL 2.0+ |
+| `utf8proc` | JuliaStrings/utf8proc v2.12.0 | MIT |
+| `certifi` | certifi/python-certifi 2026.11.20, for Mozilla's root certificates | MPL 2.0 |
+| `nanopb` | nanopb/nanopb 0.4.9.3 | zlib |
+
+Mbed TLS's git tags lack the files its releases generate, so its fork's branch is the release archive as one commit; `diff -r` against `mbedtls-4.3.0.tar.bz2` (SHA-256 `1c87cba0…`) checks it.
+
+## Elsewhere
+
+`wclobby/` depends on nothing of wc1-re's, so dosbox3d (its `retrovega` branch, which has the same C API in Rust) could take this repository as a submodule too and build the room library from it.

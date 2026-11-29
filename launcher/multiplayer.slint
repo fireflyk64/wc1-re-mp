@@ -1,0 +1,449 @@
+// The launcher's Multiplayer tab: co-op with dosbox3d's multiplayer, the
+// room joined before the game and the browser pages' public lobby. The
+// launcher's C++ (multiplayer.cpp) reads and fills the Multiplayer global.
+// The tab's text is translated in the launcher's context, LauncherWindow.
+import { Button, ComboBox, GroupBox, LineEdit, Palette, ScrollView, SpinBox, VerticalBox } from "std-widgets.slint";
+
+// A seat of the joined room (net/lobby.h); the host holds the first.
+export struct RoomSeat {
+    present: bool,
+    name: string,
+    you: bool,
+    host: bool,
+    flying: bool,
+}
+
+// What the public lobby answered this pilot's last line or request.
+export enum HallNotice { none, wait, rules, no-free-seat, looking, no-open-game }
+
+// A room's or the public lobby's chat, its newest line in view.
+component ChatLog inherits Rectangle {
+    in property <[string]> lines;
+    border-width: 1px;
+    border-color: Palette.border;
+    border-radius: 4px;
+    background: Palette.alternate-background;
+
+    scroll := ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, log.preferred-height);
+        changed content-height => {
+            self.content-y = min(0px, self.visible-height - self.content-height);
+        }
+
+        log := VerticalLayout {
+            width: scroll.visible-width;
+            padding: 6px;
+            spacing: 2px;
+            alignment: start;
+
+            for line in root.lines: Text {
+                text: line;
+                color: Palette.foreground;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// A chat's line to say; it stays in the field when said answers false.
+component ChatInput inherits HorizontalLayout {
+    in property <string> placeholder;
+    callback said(string) -> bool;
+    spacing: 8px;
+
+    input := LineEdit {
+        horizontal-stretch: 1;
+        placeholder-text: root.placeholder;
+        accepted(text) => {
+            if root.said(text) {
+                self.text = "";
+            }
+        }
+    }
+
+    Button {
+        text: @tr("Send");
+        clicked => {
+            if root.said(input.text) {
+                input.text = "";
+            }
+        }
+    }
+}
+
+// The launcher's co-op settings and the state of its room and public lobby.
+export global Multiplayer {
+    // Co-op with dosbox3d's multiplayer (SdlLauncherNetMode): 0 alone, 1 in a
+    // room, 2 hosting, 3 joining a host. net-where is the room code or the
+    // host's address.
+    in-out property <int> net-mode;
+    in-out property <string> net-where;
+    in-out property <string> net-callsign;
+    out property <bool> net-needs-where: self.net-mode == 1 || self.net-mode == 3;
+    out property <bool> net-ready: !self.net-needs-where || self.net-where != "";
+    // The room joined here before the game, as dosbox3d's page has it: who
+    // is in it, a chat, and the host's mission. The game flies in it.
+    in property <bool> room-available: true;
+    in property <bool> room-joining;
+    in property <bool> room-joined;
+    in property <string> room-error;
+    in property <string> room-code;
+    in property <bool> room-host;
+    in property <[RoomSeat]> room-seats;
+    in property <[string]> room-lines;
+    // The host's mission: from the barracks, or the series and mission.
+    in-out property <bool> room-pick-mission;
+    in-out property <int> room-series: 1;
+    in-out property <int> room-mission: 0;
+    out property <bool> room-busy: self.room-joining || self.room-joined;
+    callback room-join-requested();
+    callback room-leave-requested();
+    callback room-chat(string);
+    callback room-mission-chosen();
+    callback room-code-requested();
+    // The browser pages' public lobby: its chat, this pilot's room offered
+    // and "Join open game".
+    in property <bool> hall-entering;
+    in property <bool> hall-in;
+    in property <string> hall-error;
+    in property <int> hall-pilots;
+    in property <[string]> hall-lines;
+    in property <HallNotice> hall-notice;
+    out property <bool> hall-busy: self.hall-entering || self.hall-in;
+    callback hall-enter-requested();
+    callback hall-leave-requested();
+    callback hall-chat(string) -> bool;
+    callback hall-advertise-requested();
+    callback hall-open-game-requested();
+}
+
+export component MultiplayerTab inherits VerticalBox {
+    property <bool> room-problem: Multiplayer.net-mode == 1
+        && (!Multiplayer.room-available || Multiplayer.room-error != "");
+    // In a room, its chat box shows the room's chat or the lobby's.
+    property <int> room-chat-view: 0;
+    property <bool> room-chat-hall: Multiplayer.hall-in && root.room-chat-view == 1;
+    alignment: Multiplayer.room-joined || Multiplayer.hall-in ? LayoutAlignment.stretch : LayoutAlignment.start;
+
+    GroupBox {
+        title: @tr("LauncherWindow" => "Multiplayer");
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    enabled: !Multiplayer.room-busy;
+                    model: [
+                        @tr("LauncherWindow" => "Play alone"),
+                        @tr("LauncherWindow" => "Meet in a room"),
+                        @tr("LauncherWindow" => "Host over the network"),
+                        @tr("LauncherWindow" => "Join a host")
+                    ];
+                    current-index <=> Multiplayer.net-mode;
+                }
+
+                if Multiplayer.net-needs-where: Text {
+                    text: Multiplayer.net-mode == 3 ? @tr("LauncherWindow" => "Address") : @tr("LauncherWindow" => "Room code");
+                    vertical-alignment: center;
+                }
+
+                if Multiplayer.net-needs-where: LineEdit {
+                    horizontal-stretch: 1;
+                    enabled: !Multiplayer.room-busy;
+                    placeholder-text: Multiplayer.net-mode == 3 ? @tr("LauncherWindow" => "host or host:port") : @tr("LauncherWindow" => "4 to 64 letters, digits, - or _");
+                    text <=> Multiplayer.net-where;
+                }
+
+                if Multiplayer.net-mode == 1: Button {
+                    text: @tr("LauncherWindow" => "New code");
+                    enabled: Multiplayer.room-available && !Multiplayer.room-busy;
+                    clicked => {
+                        Multiplayer.room-code-requested();
+                    }
+                }
+
+                if Multiplayer.net-mode == 1: Button {
+                    text: Multiplayer.room-joined ? @tr("LauncherWindow" => "Leave room")
+                        : Multiplayer.room-joining ? @tr("LauncherWindow" => "Joining…") : @tr("LauncherWindow" => "Join room");
+                    enabled: Multiplayer.room-available && !Multiplayer.room-joining
+                        && (Multiplayer.room-joined || Multiplayer.net-ready);
+                    clicked => {
+                        if Multiplayer.room-joined {
+                            Multiplayer.room-leave-requested();
+                        } else {
+                            Multiplayer.room-join-requested();
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: @tr("LauncherWindow" => "Callsign");
+                    vertical-alignment: center;
+                }
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    // The public lobby knows the pilot by it in every mode.
+                    enabled: (Multiplayer.net-mode != 0 || Multiplayer.room-available)
+                        && !Multiplayer.room-busy && !Multiplayer.hall-busy;
+                    placeholder-text: @tr("LauncherWindow" => "The pilot's own");
+                    text <=> Multiplayer.net-callsign;
+                }
+            }
+
+            // The pages' public lobby: entering it, its pilots or its answer,
+            // and what it does for a room.
+            if Multiplayer.room-available: HorizontalLayout {
+                spacing: 8px;
+
+                Button {
+                    text: Multiplayer.hall-in ? @tr("LauncherWindow" => "Leave the public lobby")
+                        : Multiplayer.hall-entering ? @tr("LauncherWindow" => "Entering…") : @tr("LauncherWindow" => "Enter the public lobby");
+                    enabled: !Multiplayer.hall-entering;
+                    clicked => {
+                        if Multiplayer.hall-in {
+                            Multiplayer.hall-leave-requested();
+                        } else {
+                            Multiplayer.hall-enter-requested();
+                        }
+                    }
+                }
+
+                Text {
+                    property <bool> problem: Multiplayer.hall-notice != HallNotice.none
+                        && Multiplayer.hall-notice != HallNotice.looking;
+                    horizontal-stretch: 1;
+                    text: Multiplayer.hall-notice == HallNotice.wait ? @tr("LauncherWindow" => "Wait a few seconds")
+                        : Multiplayer.hall-notice == HallNotice.rules ? @tr("LauncherWindow" => "Lines are at most 60 characters, without links")
+                        : Multiplayer.hall-notice == HallNotice.no-free-seat ? @tr("LauncherWindow" => "Your room has no free seat")
+                        : Multiplayer.hall-notice == HallNotice.looking ? @tr("LauncherWindow" => "Looking for an open game…")
+                        : Multiplayer.hall-notice == HallNotice.no-open-game ? @tr("LauncherWindow" => "No open game found")
+                        : Multiplayer.hall-in ? @tr("LauncherWindow" => "{n} pilot in the lobby" | "{n} pilots in the lobby" % Multiplayer.hall-pilots)
+                        : @tr("LauncherWindow" => "Where the browser pages' pilots meet");
+                    color: self.problem ? #b45f06 : Palette.foreground;
+                    opacity: self.problem || Multiplayer.hall-in ? 1 : 0.65;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: @tr("LauncherWindow" => "Advertise my room");
+                    enabled: Multiplayer.hall-in && Multiplayer.room-joined;
+                    clicked => {
+                        Multiplayer.hall-advertise-requested();
+                    }
+                }
+
+                Button {
+                    text: @tr("LauncherWindow" => "Join open game");
+                    enabled: Multiplayer.hall-in && !Multiplayer.room-busy
+                        && Multiplayer.hall-notice != HallNotice.looking;
+                    clicked => {
+                        Multiplayer.hall-open-game-requested();
+                    }
+                }
+            }
+
+            Text {
+                text: Multiplayer.hall-error != "" ? @tr("LauncherWindow" => "Cannot enter the public lobby: {}", Multiplayer.hall-error)
+                    : Multiplayer.net-mode == 1 && !Multiplayer.room-available ? @tr("LauncherWindow" => "This build has no multiplayer rooms.")
+                    : Multiplayer.net-mode == 1 && Multiplayer.room-error != "" ? @tr("LauncherWindow" => "Cannot join the room: {}", Multiplayer.room-error)
+                    : Multiplayer.net-mode == 1 ? @tr("LauncherWindow" => "The first player in the room hosts; the others fly as wingmen. Join the room to meet them before you fly.")
+                    : Multiplayer.net-mode == 2 ? @tr("LauncherWindow" => "Wingmen join this computer's address, on TCP port 13255.")
+                    : Multiplayer.net-mode == 3 ? @tr("LauncherWindow" => "The host's name or IP address, with :port when it is not 13255.")
+                    : @tr("LauncherWindow" => "Fly co-op with dosbox3d's Wing Commander multiplayer: the host runs the mission, each wingman flies their own ship.");
+                color: Multiplayer.net-ready && !root.room-problem && Multiplayer.hall-error == "" ? Palette.foreground : #b45f06;
+                opacity: Multiplayer.net-ready && !root.room-problem && Multiplayer.hall-error == "" ? 0.65 : 1;
+                font-size: 12px;
+                wrap: word-wrap;
+                vertical-stretch: 0;
+            }
+        }
+    }
+
+    // In a room, the lobby's chat is the room box's other one.
+    if Multiplayer.hall-in && !Multiplayer.room-joined: GroupBox {
+        title: @tr("LauncherWindow" => "Public lobby");
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: 8px;
+
+            ChatLog {
+                vertical-stretch: 1;
+                min-height: 90px;
+                lines: Multiplayer.hall-lines;
+            }
+
+            ChatInput {
+                placeholder: @tr("LauncherWindow" => "Say something to the lobby");
+                said(text) => {
+                    Multiplayer.hall-chat(text)
+                }
+            }
+        }
+    }
+
+    if Multiplayer.room-joined: GroupBox {
+        title: @tr("LauncherWindow" => "Room {}", Multiplayer.room-code);
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 14px;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    width: 220px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    for seat in Multiplayer.room-seats: HorizontalLayout {
+                        spacing: 6px;
+
+                        Text {
+                            text: seat.present ? "●" : "○";
+                            color: seat.flying ? #1565c0 : seat.present ? #2e7d32 : Palette.foreground;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: seat.present ? seat.name : @tr("LauncherWindow" => "Free seat");
+                            color: Palette.foreground;
+                            opacity: seat.present ? 1 : 0.65;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: (seat.host ? @tr("LauncherWindow" => "host") : "")
+                                + (seat.host && (seat.you || seat.flying) ? " · " : "")
+                                + (seat.you ? @tr("LauncherWindow" => "you") : "")
+                                + (seat.you && seat.flying ? " · " : "")
+                                + (seat.flying ? @tr("LauncherWindow" => "flying") : "");
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+
+                    ChatLog {
+                        vertical-stretch: 1;
+                        min-height: 90px;
+                        lines: root.room-chat-hall ? Multiplayer.hall-lines : Multiplayer.room-lines;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        if Multiplayer.hall-in: ComboBox {
+                            horizontal-stretch: 0;
+                            model: [@tr("LauncherWindow" => "Room"), @tr("LauncherWindow" => "Lobby")];
+                            current-index <=> root.room-chat-view;
+                        }
+
+                        ChatInput {
+                            horizontal-stretch: 1;
+                            placeholder: root.room-chat-hall ? @tr("LauncherWindow" => "Say something to the lobby")
+                                : @tr("LauncherWindow" => "Say something to the room");
+                            said(text) => {
+                                if root.room-chat-hall {
+                                    return Multiplayer.hall-chat(text);
+                                }
+                                Multiplayer.room-chat(text);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+
+                Text {
+                    text: @tr("LauncherWindow" => "Start");
+                    vertical-alignment: center;
+                }
+
+                if Multiplayer.room-host: ComboBox {
+                    horizontal-stretch: 1;
+                    model: [@tr("LauncherWindow" => "From the barracks"), @tr("LauncherWindow" => "On a mission")];
+                    current-index: Multiplayer.room-pick-mission ? 1 : 0;
+                    selected(_) => {
+                        Multiplayer.room-pick-mission = self.current-index == 1;
+                        Multiplayer.room-mission-chosen();
+                    }
+                }
+
+                if Multiplayer.room-host && Multiplayer.room-pick-mission: Text {
+                    text: @tr("LauncherWindow" => "Series");
+                    vertical-alignment: center;
+                }
+
+                if Multiplayer.room-host && Multiplayer.room-pick-mission: SpinBox {
+                    minimum: 1;
+                    maximum: 13;
+                    value <=> Multiplayer.room-series;
+                    edited(_) => {
+                        Multiplayer.room-mission-chosen();
+                    }
+                }
+
+                if Multiplayer.room-host && Multiplayer.room-pick-mission: Text {
+                    text: @tr("LauncherWindow" => "Mission");
+                    vertical-alignment: center;
+                }
+
+                if Multiplayer.room-host && Multiplayer.room-pick-mission: SpinBox {
+                    minimum: 0;
+                    maximum: 3;
+                    value <=> Multiplayer.room-mission;
+                    edited(_) => {
+                        Multiplayer.room-mission-chosen();
+                    }
+                }
+
+                if !Multiplayer.room-host: Text {
+                    horizontal-stretch: 1;
+                    text: @tr("LauncherWindow" => "The host chooses where the game starts.");
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: Multiplayer.room-host
+                    ? @tr("LauncherWindow" => "Starting the game here starts it for everyone in the room.")
+                    : @tr("LauncherWindow" => "Your game starts when the host starts theirs.");
+                color: Palette.foreground;
+                opacity: 0.65;
+                font-size: 12px;
+                wrap: word-wrap;
+                vertical-stretch: 0;
+            }
+        }
+    }
+}
