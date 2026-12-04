@@ -77,6 +77,14 @@ typedef struct NetGunStore {
 
 #define NET_TREE_SIZE 152
 #define NET_DOS_GUN_SIZE 5
+/* A ship's guns: aShipWeaponsTable's count byte and ten of them. */
+#define NET_GUN_SLOTS 10
+/* The camera views new_view knows, and the longest fly-by taken from a host
+ * (the game's own is 120 frames, six seconds). */
+#define NET_VIEW_MAX 15
+/* The fastest set speed taken off the wire: 32767 in the game's 256ths. */
+#define NET_SPEED_MOST (32767u << 8)
+#define NET_FLYBY_FRAMES 240
 
 void SdlNetReadLocation(int slot, wcnet_Location *loc);
 void SdlNetWriteLocation(const wcnet_Location *loc, int slot);
@@ -86,6 +94,8 @@ int SdlNetParseHealth(const wcnet_ShipHealth *wire, NetHealth *health);
 void SdlNetFillHealth(wcnet_ShipHealth *wire, NetHealthStore *store, const NetHealth *health);
 void SdlNetBindHealth(wcnet_ShipHealth *wire, NetHealthStore *store);
 void SdlNetReadGun(int slot, int gun, NetGunStore *store, int *guns);
+int SdlNetGunValid(const pb_bytes_array_t *record, uint32_t guns);
+int SdlNetRatingValid(uint32_t rating);
 void SdlNetWriteGun(int slot, int gun, const pb_bytes_array_t *record, int guns);
 void SdlNetReadTree(unsigned char tree[NET_TREE_SIZE]);
 void SdlNetWriteTree(const pb_bytes_array_t *tree);

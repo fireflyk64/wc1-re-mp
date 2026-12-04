@@ -5,6 +5,7 @@
  * One thread reads the client's events into a board of slots, which the C
  * side reads under a mutex and a condition variable; a thread for each player
  * sends that player's reliable messages in order. */
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,17 @@ const size_t kMaxBestEffort = 16000;
 const size_t kMaxReliable = 16 << 20;
 const size_t kBestEffortKept = 64;
 const size_t kPageKept = 256;
+/* A page's lobby message is a line of JSON: anything longer is not kept. */
+const size_t kPageMessageMost = 64 * 1024;
+/* What a peer has sent that the game has not read: so many messages and
+ * bytes at most while the game holds its link, and fewer of a peer whose
+ * link nobody has taken (another guest's, which no guest reads). A peer
+ * that sends more has its link dropped: reliable messages cannot lose one.
+ * (dosbox3d's wclobby/src/lib.rs has the same.) */
+const size_t kInboxMost = 65536;
+const size_t kInboxBytes = size_t(64) << 20;
+const size_t kUntakenInboxMost = 4096;
+const size_t kUntakenInboxBytes = size_t(16) << 20;
 /* How long close() lets queued messages go out, and waits for the leave. */
 const int kCloseTimeoutMs = 3000;
 
@@ -50,6 +62,7 @@ struct Slot {
     /* The C side holds a stream for the current generation. */
     bool attached = false;
     std::deque<std::string> inbox;
+    size_t inboxBytes = 0;
     std::deque<std::string> beInbox;
 
     bool Live() const { return occupied && (link == LinkState::Up || link == LinkState::Flaky); }
@@ -72,6 +85,7 @@ struct Slot {
         gen++;
         attached = false;
         inbox.clear();
+        inboxBytes = 0;
         beInbox.clear();
     }
 };
@@ -144,6 +158,8 @@ struct Board {
             /* (Left in the game's inbox, a browser guest's hello would make
              * the host accept a peer whose game has not said a word.) */
             LinkUp(from);
+            if (data.size() > kPageMessageMost)
+                return;
             if (pageInbox.size() >= kPageKept)
                 pageInbox.pop_front();
             pageInbox.emplace_back(from, std::move(data));
@@ -160,8 +176,17 @@ struct Board {
         }
         /* Data flows only over an open channel: as good as "connected". */
         LinkUp(from);
-        if (Slot *p = At(from))
+        if (Slot *p = At(from)) {
+            if (p->inbox.size() >= (p->attached ? kInboxMost : kUntakenInboxMost) ||
+                p->inboxBytes + data.size() > (p->attached ? kInboxBytes : kUntakenInboxBytes)) {
+                Log(LOG_INFO, "player " + std::to_string(from) +
+                                  " sent more than is kept unread: its link dropped");
+                p->NewGeneration();
+                return;
+            }
+            p->inboxBytes += data.size();
             p->inbox.push_back(std::move(data));
+        }
     }
     void DeliverBestEffort(uint16_t from, std::string data)
     {
@@ -471,7 +496,10 @@ void FillBuf(wclobby_buf_t *out, const std::string &data)
 {
     out->len = data.size();
     out->data = static_cast<uint8_t *>(std::malloc(data.size() ? data.size() : 1));
-    if (!data.empty())
+    /* No memory for it: an empty message, which its reader takes for none. */
+    if (out->data == nullptr)
+        out->len = 0;
+    else if (!data.empty())
         std::memcpy(out->data, data.data(), data.size());
 }
 
@@ -627,6 +655,7 @@ int wclobby_recv(wclobby_t *h, uint16_t from, uint32_t gen, int32_t timeout_ms, 
         if (!p->inbox.empty()) {
             data = std::move(p->inbox.front());
             p->inbox.pop_front();
+            p->inboxBytes -= std::min(p->inboxBytes, data.size());
             return 1;
         }
         return p->Live() ? 0 : -1;

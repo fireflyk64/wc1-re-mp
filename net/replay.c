@@ -147,6 +147,13 @@ static void NetReplaySpawn(const wcnet_Spawn *spawn)
 
     if (!spawn->has_mission_ship_id)
         return;
+    /* init_ship indexes the mission's ships and nav points with them. */
+    if (spawn->mission_ship_id >= MISSION_SHIP_STORAGE_COUNT ||
+        spawn->situation_id >= MISSION_NAV_POINT_COUNT) {
+        SdlNetLog(1, "dropped the spawn of mission ship %u at nav point %u",
+                  (unsigned)spawn->mission_ship_id, (unsigned)spawn->situation_id);
+        return;
+    }
     NetLoadShipTypes(spawn);
     /* A second ship of a mission ship already in a slot: the game refuses one
      * it finds, so its entry is hidden for the call. */
@@ -167,7 +174,7 @@ static void NetReplaySpawn(const wcnet_Spawn *spawn)
     SdlNetTakePredictedMissile(slot);
     if ((int)spawn->ship_id == SdlNetOwnNet())
         SdlNetSetHostBodyPilot(slot);
-    else if (spawn->has_pilot)
+    else if (spawn->has_pilot && SdlNetRatingValid(spawn->pilot))
         acShipRating[slot] = (signed char)spawn->pilot;
 }
 
@@ -178,7 +185,9 @@ static void NetApplyLock(int shooter, const wcnet_WeaponFire *fire)
     if (fire->has_target) {
         int local = SdlNetToLocal((int)fire->target);
 
-        if (local != NET_INVALID_SLOT && NetInUse(local))
+        /* A lock is on a ship: the AI reads its side and its maneuver from
+         * tables of the ship slots. */
+        if (local != NET_INVALID_SLOT && local < NET_SHIP_SLOTS && NetInUse(local))
             target = local;
     }
     acShipTargetTable[shooter] = (signed char)target;
@@ -237,10 +246,22 @@ void SdlNetQueueFire(int shooter, int gun, int missile, int hasSeq, uint32_t seq
     event->fire.guns = (uint32_t)guns;
 }
 
+/* Whether fire_weapon can take a shot: the gun is one of the shooter's, by
+ * the count that comes with its record or else by the shooter's own. */
+static int NetFireValid(int shooter, const wcnet_WeaponFire *fire, int hasRecord)
+{
+    uint32_t guns = hasRecord ? fire->guns : (uint32_t)(unsigned char)aShipWeaponsTable[shooter][0];
+
+    if (hasRecord && !SdlNetGunValid(fire->gun, fire->guns))
+        return 0;
+    return guns <= NET_GUN_SLOTS && fire->gun_id < guns;
+}
+
 static void NetReplayFire(const wcnet_WeaponFire *fire, int fromClient)
 {
     int shooter;
-    int gun = (int)fire->gun_id;
+    int gun;
+    int hasRecord = fire->gun != NULL && fire->gun->size == NET_DOS_GUN_SIZE;
     int missile;
     int result;
 
@@ -259,16 +280,24 @@ static void NetReplayFire(const wcnet_WeaponFire *fire, int fromClient)
     if (shooter == NET_INVALID_SLOT || shooter >= NET_SHIP_SLOTS || !NetInUse(shooter) ||
         SdlNetFreeTemporarySlots() < 5)
         return;
+    if (!NetFireValid(shooter, fire, hasRecord)) {
+        SdlNetLog(1, "dropped a shot of slot %d: gun %u of %u", shooter,
+                  (unsigned)fire->gun_id, (unsigned)fire->guns);
+        return;
+    }
+    gun = (int)fire->gun_id;
     NetApplyLock(shooter, fire);
-    if (fire->gun != NULL && fire->gun->size == NET_DOS_GUN_SIZE)
+    if (hasRecord)
         SdlNetWriteGun(shooter, gun, fire->gun, (int)fire->guns);
     missile = SdlNetFireGun(shooter, gun, &result);
     if (fromClient) {
         NetGunStore record;
         int guns;
 
+        /* The other wingmen get the record as it was before the shot (a
+         * missile leaves the table when it flies), checked above. */
         SdlNetReadGun(shooter, gun, &record, &guns);
-        if (fire->gun != NULL && fire->gun->size <= sizeof(record.bytes)) {
+        if (hasRecord) {
             record.size = fire->gun->size;
             memcpy(record.bytes, fire->gun->bytes, fire->gun->size);
             guns = (int)fire->guns;
@@ -299,10 +328,15 @@ static void NetReplayDamage(const wcnet_Damage *damage, int fromClient)
         return;
     if (fromClient && (target >= NET_SHIP_SLOTS || aeObjectClass[target] < OBJECT_CLASS_SHIP))
         return;
+    /* A ship-class object takes the hit on shields and armor, which only
+     * the ship slots have. */
+    if (target >= NET_SHIP_SLOTS && aeObjectClass[target] >= OBJECT_CLASS_SHIP)
+        return;
     if (damage->has_shooter) {
         int shooter = SdlNetToLocal((int)damage->shooter);
 
-        if (shooter != NET_INVALID_SLOT) {
+        /* A shooter that has gone since leaves the hit without one. */
+        if (shooter != NET_INVALID_SLOT && NetInUse(shooter)) {
             int bolt = NetFindBoltOf(shooter);
 
             source = bolt != -1 ? bolt : shooter;
@@ -351,7 +385,7 @@ static void NetReplayDespawn(const wcnet_Despawn *despawn)
         return;
     if (despawn->has_shooter) {
         source = SdlNetToLocal((int)despawn->shooter);
-        if (source == NET_INVALID_SLOT)
+        if (source == NET_INVALID_SLOT || !NetInUse(source))
             source = -1;
     }
     SdlNetLog(3, "replay despawn of slot %d%s%s", slot,
@@ -374,14 +408,27 @@ static void NetReplayDespawn(const wcnet_Despawn *despawn)
     SdlNetTakePredictedMissile(slot);
 }
 
+/* The fly-by's camera: one of the game's views (new_view's 0 to 15) on a
+ * ship that is there, for no longer than NET_FLYBY_FRAMES. */
 static void NetReplayAutopilot(const wcnet_AutoPilotEvent *autopilot)
 {
+    uint32_t frames = autopilot->duration;
+
+    if (!autopilot->finish_camera &&
+        (autopilot->cam_ship_type > NET_VIEW_MAX || autopilot->cam_mode >= SPACE_OBJECT_COUNT ||
+         !NetInUse((int)autopilot->cam_mode))) {
+        SdlNetLog(1, "dropped a fly-by: view %u of slot %u", (unsigned)autopilot->cam_ship_type,
+                  (unsigned)autopilot->cam_mode);
+        return;
+    }
+    if (frames > NET_FLYBY_FRAMES)
+        frames = NET_FLYBY_FRAMES;
     bNetCinematic = 1;
     if (autopilot->finish_camera)
         visit_the_cinema(0, 0, 0);
     else
         visit_the_cinema((int)autopilot->cam_ship_type, (int)autopilot->cam_mode,
-                         (short)autopilot->duration);
+                         (short)frames);
     bNetCinematic = 0;
 }
 

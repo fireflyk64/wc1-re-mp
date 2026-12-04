@@ -61,7 +61,9 @@ void SdlNetWriteLocation(const wcnet_Location *loc, int slot)
         NetWriteVector(&loc->up, &aShipUpVector[slot]);
         NetWriteVector(&loc->fore, &aShipFwdVec[slot]);
     }
-    if (loc->has_set_speed)
+    /* A set speed is a ship's own, in 256ths: the game divides by sums of
+     * it, which a number near the top of 32 bits brings to zero. */
+    if (loc->has_set_speed && loc->set_speed <= NET_SPEED_MOST)
         anShipSpeed[slot] = (int)loc->set_speed;
 }
 
@@ -94,11 +96,19 @@ void SdlNetWriteHealth(int slot, const NetHealth *health, int keepPilot)
     asShipAccumulatedDmg[slot] = health->damagePoints;
     acPilotHitPointsArray[slot] = (signed char)health->coreHp;
     acShipDmg[slot] = (signed char)health->hullCounter;
-    if (!keepPilot)
+    if (!keepPilot && SdlNetRatingValid(health->pilot))
         acShipRating[slot] = (signed char)health->pilot;
     acShipDestroyedWeaponCountArray[slot] = (signed char)health->gunDamage;
     acShipCommunicatorArray[slot] = (signed char)health->engineFlag;
     asShipWpnEnergyList[slot] = health->gunEnergy;
+}
+
+/* A pilot's rating as the wire carries it, a byte: none (-1), or one the
+ * game has a pilot or an ace for. explode() indexes the campaign's four ace
+ * flags with those above Iceman's. */
+int SdlNetRatingValid(uint32_t rating)
+{
+    return rating == 0xFF || rating <= RATING_ACE_KNIGHT;
 }
 
 /* dosbox3d takes a snapshot only with all eight of its array entries. */
@@ -189,11 +199,33 @@ void SdlNetReadGun(int slot, int gun, NetGunStore *store, int *guns)
     *guns = (unsigned char)aShipWeaponsTable[slot][0];
 }
 
+/* Whether a gun record and its count are the game's to take: any bytes
+ * arrive. fire_weapon indexes aObjectTypeData with the type and makes an
+ * object of its class, position_child indexes the hardpoints with the
+ * hardpoint, and the game loops over the count. */
+int SdlNetGunValid(const pb_bytes_array_t *record, uint32_t guns)
+{
+    enum ObjectClass objectClass;
+    int type;
+    int hardpoint;
+
+    if (record == NULL || record->size != NET_DOS_GUN_SIZE || guns > NET_GUN_SLOTS)
+        return 0;
+    type = (short)(record->bytes[0] | (record->bytes[1] << 8));
+    hardpoint = (short)(record->bytes[2] | (record->bytes[3] << 8));
+    if (type < 0 || type >= OBJECT_TYPE_COUNT || hardpoint < 0 ||
+        hardpoint >= CHILD_OFFSET_COUNT)
+        return 0;
+    objectClass = aObjectTypeData[type].objectClass;
+    return objectClass == OBJECT_CLASS_PROJECTILE || objectClass == OBJECT_CLASS_MISSILE ||
+           objectClass == OBJECT_CLASS_MINE;
+}
+
 void SdlNetWriteGun(int slot, int gun, const pb_bytes_array_t *record, int guns)
 {
     ShipWeaponSlot weapon;
 
-    if (record == NULL || record->size != NET_DOS_GUN_SIZE || gun < 0 || gun >= 10 ||
+    if (guns < 0 || !SdlNetGunValid(record, (uint32_t)guns) || gun < 0 || gun >= guns ||
         slot < 0 || slot >= NET_SHIP_SLOTS)
         return;
     weapon.type = (enum ObjectType)(short)(record->bytes[0] | (record->bytes[1] << 8));
@@ -251,22 +283,41 @@ void SdlNetReadTree(unsigned char tree[NET_TREE_SIZE])
     memcpy(tree, dos + DOS_TREE_OFFSET, NET_TREE_SIZE);
 }
 
+/* An objective as the game indexes with it: one of a nav point (type 0), of
+ * a mission ship (1 to 4), or the table's end (-1). objective_lost reads the
+ * mission ships with the index of any type. */
+static int NetObjectiveValid(const MissionObjective *objective)
+{
+    int type = objective->type;
+    int index = objective->index;
+
+    if (type == -1)
+        return 1;
+    if (type < 0 || type > 4 || index < 0)
+        return 0;
+    return index < (type == 0 ? MISSION_NAV_POINT_COUNT : MISSION_SHIP_STORAGE_COUNT);
+}
+
 /* The host's progress into our table, field by field where the blob covers
- * a whole field; our own pointers stay. */
+ * a whole field; our own pointers stay. The table is the host's memory, so a
+ * record the game could not index with drops all of it. */
 void SdlNetWriteTree(const pb_bytes_array_t *tree)
 {
     unsigned char dos[MISSION_OBJECTIVE_COUNT * DOS_OBJECTIVE_SIZE];
+    MissionObjective objectives[MISSION_OBJECTIVE_COUNT];
     int i;
 
     if (tree == NULL || tree->size != NET_TREE_SIZE)
         return;
     memset(dos, 0, sizeof(dos));
     memcpy(dos + DOS_TREE_OFFSET, tree->bytes, NET_TREE_SIZE);
+    memcpy(objectives, aMissionObjectivesArray, sizeof(objectives));
     for (i = 0; i < MISSION_OBJECTIVE_COUNT; i++) {
-        MissionObjective *objective = &aMissionObjectivesArray[i];
+        MissionObjective *objective = &objectives[i];
         const unsigned char *at = dos + i * DOS_OBJECTIVE_SIZE;
         int start = i * DOS_OBJECTIVE_SIZE;
         int end = DOS_TREE_OFFSET + NET_TREE_SIZE;
+        int changed = 0;
 
 #define NET_COVERS(offset, size) \
     (start + (offset) >= DOS_TREE_OFFSET && start + (offset) + (size) <= end)
@@ -276,10 +327,14 @@ void SdlNetWriteTree(const pb_bytes_array_t *tree)
             objective->mapY = NetGet16(at + 0x02);
         if (NET_COVERS(0x04, 1))
             objective->field_4 = at[0x04];
-        if (NET_COVERS(0x05, 2))
+        if (NET_COVERS(0x05, 2)) {
             objective->type = NetGet16(at + 0x05);
-        if (NET_COVERS(0x07, 1))
+            changed = 1;
+        }
+        if (NET_COVERS(0x07, 1)) {
             objective->index = (signed char)at[0x07];
+            changed = 1;
+        }
         if (NET_COVERS(0x08, 1))
             objective->flags = at[0x08];
         if (NET_COVERS(0x0D, 12)) {
@@ -288,7 +343,13 @@ void SdlNetWriteTree(const pb_bytes_array_t *tree)
             objective->position.z = NetGet32(at + 0x15);
         }
 #undef NET_COVERS
+        if (changed && !NetObjectiveValid(objective)) {
+            SdlNetLog(1, "dropped the host's objectives: record %d has type %d, index %d", i,
+                      objective->type, objective->index);
+            return;
+        }
     }
+    memcpy(aMissionObjectivesArray, objectives, sizeof(objectives));
 }
 
 /* As dosbox3d counts them: up to the record whose type is -1, at most 15. */

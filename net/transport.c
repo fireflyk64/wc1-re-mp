@@ -51,12 +51,27 @@ static int NetSocketError(void)
 #include "wclobby.h"
 #endif
 
+/* The largest message sent, which the framing's 23 bits of length hold. */
 #define NET_MAX_MESSAGE ((1 << 23) - 1)
+/* The largest message taken. The game's own are a few kilobytes at most (a
+ * start state: ten ships and their events); this is far more, and far less
+ * than the 8 MiB a frame can announce or the 16 MiB a room carries. */
+#define NET_MESSAGE_MOST (1 << 20)
+/* A TCP frame's header: a best-effort bit and 23 bits of length. */
+#define NET_FRAME_HEADER 3
+#define NET_READ_SIZE 65536
+/* The receive buffer never grows past one whole message and one read. */
+#define NET_RX_LIMIT ((size_t)NET_MESSAGE_MOST + NET_FRAME_HEADER + NET_READ_SIZE)
+#define NET_PUMP_READS 64
+/* What a stream's unread messages may hold in memory, decoded: a repeated
+ * entry of two bytes on the wire is a whole struct here. */
+#define NET_QUEUED_MOST ((size_t)64 << 20)
 #define NET_QUEUE_LIMIT 1024
 #define NET_BEST_EFFORT_KEPT 64
 
 typedef struct NetQueue {
     wcnet_NetworkMessage *items[NET_QUEUE_LIMIT];
+    size_t costs[NET_QUEUE_LIMIT];
     int head;
     int count;
 } NetQueue;
@@ -69,6 +84,7 @@ struct NetStream {
     unsigned char *rx;
     size_t rxSize;
     size_t rxCap;
+    size_t queued; /* the memory of the messages in the queues */
 #ifdef SDL_NET_LOBBY
     wclobby_t *room;
     uint16_t player;
@@ -147,40 +163,62 @@ void SdlNetFreeMessage(wcnet_NetworkMessage *msg)
     memset(msg, 0, sizeof(*msg));
 }
 
-static void NetQueuePush(NetQueue *queue, wcnet_NetworkMessage *msg, int keep)
+/* What a decoded message holds in memory, about: its bytes on the wire and
+ * its frames' repeated entries. */
+static size_t NetMessageCost(const wcnet_NetworkMessage *msg, size_t wireSize)
 {
-    if (queue->count >= keep) {
-        wcnet_NetworkMessage *old = queue->items[queue->head];
+    size_t cost = sizeof(*msg) + wireSize;
 
-        SdlNetFreeMessage(old);
-        free(old);
-        queue->head = (queue->head + 1) % NET_QUEUE_LIMIT;
-        queue->count--;
-    }
-    queue->items[(queue->head + queue->count) % NET_QUEUE_LIMIT] = msg;
-    queue->count++;
+    if (msg->has_frame)
+        cost += msg->frame.update_count * sizeof(wcnet_ShipUpdate) +
+                msg->frame.event_count * sizeof(wcnet_Event);
+    if (msg->has_game && msg->game.has_starting_state)
+        cost += msg->game.starting_state.update_count * sizeof(wcnet_ShipUpdate) +
+                msg->game.starting_state.event_count * sizeof(wcnet_Event);
+    return cost;
 }
 
-static wcnet_NetworkMessage *NetQueuePop(NetQueue *queue)
+static wcnet_NetworkMessage *NetQueuePop(NetStream *stream, NetQueue *queue)
 {
     wcnet_NetworkMessage *msg;
 
     if (queue->count == 0)
         return NULL;
     msg = queue->items[queue->head];
+    stream->queued -= queue->costs[queue->head];
     queue->head = (queue->head + 1) % NET_QUEUE_LIMIT;
     queue->count--;
     return msg;
 }
 
-static void NetQueueClear(NetQueue *queue)
+static void NetQueueDrop(NetStream *stream, NetQueue *queue)
 {
-    wcnet_NetworkMessage *msg;
+    wcnet_NetworkMessage *old = NetQueuePop(stream, queue);
 
-    while ((msg = NetQueuePop(queue)) != NULL) {
-        SdlNetFreeMessage(msg);
-        free(msg);
+    if (old != NULL) {
+        SdlNetFreeMessage(old);
+        free(old);
     }
+}
+
+static void NetQueuePush(NetStream *stream, NetQueue *queue, wcnet_NetworkMessage *msg,
+                         size_t cost, int keep)
+{
+    int at;
+
+    if (queue->count >= keep)
+        NetQueueDrop(stream, queue);
+    at = (queue->head + queue->count) % NET_QUEUE_LIMIT;
+    queue->items[at] = msg;
+    queue->costs[at] = cost;
+    queue->count++;
+    stream->queued += cost;
+}
+
+static void NetQueueClear(NetStream *stream, NetQueue *queue)
+{
+    while (queue->count > 0)
+        NetQueueDrop(stream, queue);
 }
 
 /* dosbox3d routes chat, and what WC1 does not know (other games' presence
@@ -208,9 +246,16 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
 {
     wcnet_NetworkMessage *msg;
     pb_istream_t in;
+    size_t cost;
 
     if (size == 0 || NetIsPageMessage(data, size))
         return;
+    if (size > NET_MESSAGE_MOST) {
+        SdlNetLog(0, "a message of %lu bytes, more than any of the game's: closing the link",
+                  (unsigned long)size);
+        stream->dead = 1;
+        return;
+    }
     msg = (wcnet_NetworkMessage *)calloc(1, sizeof(*msg));
     if (msg == NULL)
         return;
@@ -225,21 +270,81 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
         }
         return;
     }
+    cost = NetMessageCost(msg, size);
+    /* Best-effort messages may be lost, and the oldest are; the others may
+     * not, and a peer that sends more than is kept unread loses its link. */
+    while (bestEffort && stream->bestEffort.count > 0 &&
+           stream->queued + cost > NET_QUEUED_MOST)
+        NetQueueDrop(stream, &stream->bestEffort);
+    if (stream->queued + cost > NET_QUEUED_MOST) {
+        SdlNetFreeMessage(msg);
+        free(msg);
+        if (!bestEffort) {
+            SdlNetLog(0, "more unread messages than are kept: closing the link");
+            stream->dead = 1;
+        }
+        return;
+    }
     if (bestEffort)
-        NetQueuePush(&stream->bestEffort, msg, NET_BEST_EFFORT_KEPT);
+        NetQueuePush(stream, &stream->bestEffort, msg, cost, NET_BEST_EFFORT_KEPT);
     else
-        NetQueuePush(&stream->queues[NetCategory(msg)], msg, NET_QUEUE_LIMIT);
+        NetQueuePush(stream, &stream->queues[NetCategory(msg)], msg, cost, NET_QUEUE_LIMIT);
 }
 
+/* The frames complete in the buffer, delivered; what is left moves to its
+ * start. */
+static void NetDeliverFrames(NetStream *stream)
+{
+    size_t at = 0;
+
+    while (!stream->dead && stream->rxSize - at >= NET_FRAME_HEADER) {
+        const unsigned char *frame = stream->rx + at;
+        int bestEffort = (frame[0] & 0x80) != 0;
+        size_t length = ((size_t)(frame[0] & 0x7f) << 16) | ((size_t)frame[1] << 8) | frame[2];
+
+        if (length == 0 || length > NET_MESSAGE_MOST) {
+            if (length != 0)
+                SdlNetLog(0, "a message of %lu bytes, more than any of the game's: closing the link",
+                          (unsigned long)length);
+            stream->dead = 1;
+            break;
+        }
+        if (stream->rxSize - at < NET_FRAME_HEADER + length)
+            break;
+        NetDeliver(stream, frame + NET_FRAME_HEADER, length, bestEffort);
+        at += NET_FRAME_HEADER + length;
+    }
+    if (stream->dead)
+        at = stream->rxSize;
+    memmove(stream->rx, stream->rx + at, stream->rxSize - at);
+    stream->rxSize -= at;
+}
+
+/* Reads what has arrived, frame by frame. The buffer holds one frame of the
+ * largest size and one read, and no more: its frames are delivered after
+ * every read, so that a peer that keeps sending fills the queues, which drop
+ * their oldest, and not the memory. A pump reads NET_PUMP_READS times at
+ * most; the rest waits in the socket for the next. */
 static void NetPumpTcp(NetStream *stream)
 {
-    for (;;) {
+    int reads;
+
+    for (reads = 0; reads < NET_PUMP_READS && !stream->dead; reads++) {
         int got;
 
-        if (stream->rxCap - stream->rxSize < 65536) {
-            size_t cap = stream->rxCap ? stream->rxCap * 2 : 131072;
-            unsigned char *rx = (unsigned char *)realloc(stream->rx, cap);
+        if (stream->rxCap - stream->rxSize < NET_READ_SIZE) {
+            size_t cap = stream->rxCap ? stream->rxCap * 2 : 2 * NET_READ_SIZE;
+            unsigned char *rx;
 
+            if (cap > NET_RX_LIMIT)
+                cap = NET_RX_LIMIT;
+            /* NetDeliverFrames leaves less than a whole frame, so there is
+             * room for a read under the limit. */
+            if (cap - stream->rxSize < NET_READ_SIZE) {
+                stream->dead = 1;
+                return;
+            }
+            rx = (unsigned char *)realloc(stream->rx, cap);
             if (rx == NULL) {
                 stream->dead = 1;
                 return;
@@ -247,8 +352,7 @@ static void NetPumpTcp(NetStream *stream)
             stream->rx = rx;
             stream->rxCap = cap;
         }
-        got = recv(stream->sock, (char *)stream->rx + stream->rxSize,
-                   (int)(stream->rxCap - stream->rxSize), 0);
+        got = recv(stream->sock, (char *)stream->rx + stream->rxSize, NET_READ_SIZE, 0);
         if (got == 0) {
             stream->dead = 1;
             break;
@@ -259,26 +363,7 @@ static void NetPumpTcp(NetStream *stream)
             break;
         }
         stream->rxSize += (size_t)got;
-    }
-    for (;;) {
-        size_t length;
-        int bestEffort;
-
-        if (stream->rxSize < 3)
-            break;
-        bestEffort = (stream->rx[0] & 0x80) != 0;
-        length = ((size_t)(stream->rx[0] & 0x7f) << 16) |
-                 ((size_t)stream->rx[1] << 8) | stream->rx[2];
-        if (length == 0) {
-            stream->dead = 1;
-            stream->rxSize = 0;
-            break;
-        }
-        if (stream->rxSize < 3 + length)
-            break;
-        NetDeliver(stream, stream->rx + 3, length, bestEffort);
-        memmove(stream->rx, stream->rx + 3 + length, stream->rxSize - 3 - length);
-        stream->rxSize -= 3 + length;
+        NetDeliverFrames(stream);
     }
 }
 
@@ -418,7 +503,7 @@ int SdlNetPoll(NetStream *stream, int category, wcnet_NetworkMessage *msg)
     if (stream == NULL)
         return -1;
     NetPump(stream);
-    got = NetQueuePop(&stream->queues[category]);
+    got = NetQueuePop(stream, &stream->queues[category]);
     if (got == NULL)
         return stream->dead ? -1 : 0;
     *msg = *got;
@@ -433,7 +518,7 @@ int SdlNetPollBestEffort(NetStream *stream, wcnet_NetworkMessage *msg)
     if (stream == NULL)
         return -1;
     NetPump(stream);
-    got = NetQueuePop(&stream->bestEffort);
+    got = NetQueuePop(stream, &stream->bestEffort);
     if (got == NULL)
         return stream->dead ? -1 : 0;
     *msg = *got;
@@ -492,8 +577,8 @@ void SdlNetCloseStream(NetStream *stream)
     if (stream->sock != NET_BAD_SOCKET)
         NetCloseSocket(stream->sock);
     for (i = 0; i < 2; i++)
-        NetQueueClear(&stream->queues[i]);
-    NetQueueClear(&stream->bestEffort);
+        NetQueueClear(stream, &stream->queues[i]);
+    NetQueueClear(stream, &stream->bestEffort);
     free(stream->rx);
     free(stream);
 }
