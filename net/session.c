@@ -17,6 +17,20 @@
 #define NET_HEALTH_PERIOD 30
 #define NET_MAX_FIRES 64
 #define NET_PILOT_ICEMAN 3
+/* Events: those of this machine's waiting for its next frame, those taken
+ * from one frame of another machine's, and those of other machines' waiting
+ * for the game's next frame. A frame of play has a few dozen at its busiest
+ * (a nav point's ships, a volley from every ship and its hits); these are a
+ * hundred times that, and what stops a peer that sends them without end. */
+#define NET_EVENTS_KEPT 16384
+#define NET_FRAME_EVENTS 4096
+#define NET_EVENTS_QUEUED 16384
+typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
+/* A chat line's text as it is shown, logged and relayed: longer than the
+ * pages' own chat lines (200 characters). */
+#define NET_CHAT_MOST 256
+/* How long a connection may take to send its Connect. */
+#define NET_INTRODUCTION_MS 30000.0
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
@@ -43,6 +57,7 @@ typedef struct NetConfig {
 typedef struct NetClient {
     NetStream *stream;
     int greeted;
+    double connectedAt;
     char callsign[32];
     int protocol;
     int inMission;
@@ -319,11 +334,10 @@ static int NetSlotInUse(int slot)
  * them to its own, its own ship being its slot 0. */
 int SdlNetToLocal(int net)
 {
-    if (nNetRole != NET_ROLE_CLIENT)
-        return net;
+    /* The ids come off the wire: the host's own are its slots, in range. */
     if (net < 0 || net >= SPACE_OBJECT_COUNT)
         return NET_INVALID_SLOT;
-    if (net >= NET_SHIP_SLOTS)
+    if (nNetRole != NET_ROLE_CLIENT || net >= NET_SHIP_SLOTS)
         return net;
     return anNetToLocal[net];
 }
@@ -470,6 +484,10 @@ wcnet_Event *SdlNetQueueEvent(NetHealthStore **health, NetGunStore **gun)
 {
     NetPendingEvent *e;
 
+    /* A frame's events are counted in 16 bits on the wire (pb_size_t), and
+     * a guest's can each make one of the host's: no more than these wait. */
+    if (stNetPending.eventCount >= NET_EVENTS_KEPT)
+        return NULL;
     if (stNetPending.eventCount == stNetPending.eventCap) {
         int cap = stNetPending.eventCap ? stNetPending.eventCap * 2 : 64;
         NetPendingEvent *events = (NetPendingEvent *)realloc(
@@ -508,15 +526,18 @@ wcnet_Event *SdlNetQueuedEvent(int index, NetHealthStore **health)
 static void NetBindFrame(wcnet_NetworkMessage *msg, int skipEvents)
 {
     int i;
+    int count;
     wcnet_Frame *frame = &msg->frame;
 
     *frame = stNetPending.extra;
     msg->has_frame = true;
-    frame->update_count = (pb_size_t)stNetPending.updateCount;
+    frame->update_count = 0;
     frame->update = NULL;
-    if (stNetPending.updateCount > 0) {
+    if (stNetPending.updateCount > 0)
         frame->update = (wcnet_ShipUpdate *)malloc(
             (size_t)stNetPending.updateCount * sizeof(wcnet_ShipUpdate));
+    if (frame->update != NULL) {
+        frame->update_count = (pb_size_t)stNetPending.updateCount;
         for (i = 0; i < stNetPending.updateCount; i++) {
             NetPendingUpdate *u = &stNetPending.updates[i];
 
@@ -527,10 +548,15 @@ static void NetBindFrame(wcnet_NetworkMessage *msg, int skipEvents)
     }
     if (skipEvents > stNetPending.eventCount)
         skipEvents = stNetPending.eventCount;
-    frame->event_count = (pb_size_t)(stNetPending.eventCount - skipEvents);
+    /* The count and the copies below are one number: SdlNetQueueEvent keeps
+     * it within pb_size_t. */
+    count = stNetPending.eventCount - skipEvents;
+    frame->event_count = 0;
     frame->event = NULL;
-    if (frame->event_count > 0) {
-        frame->event = (wcnet_Event *)malloc(frame->event_count * sizeof(wcnet_Event));
+    if (count > 0)
+        frame->event = (wcnet_Event *)malloc((size_t)count * sizeof(wcnet_Event));
+    if (frame->event != NULL) {
+        frame->event_count = (pb_size_t)count;
         for (i = skipEvents; i < stNetPending.eventCount; i++) {
             NetPendingEvent *e = &stNetPending.events[i];
 
@@ -773,6 +799,7 @@ static void NetAcceptClients(void)
         }
         memset(&astNetClients[net], 0, sizeof(NetClient));
         astNetClients[net].stream = stream;
+        astNetClients[net].connectedAt = SdlNetNowMs();
         SdlNetLog(1, "a guest connects as player %d; waiting for its introduction", net);
     }
 }
@@ -837,6 +864,18 @@ static int NetSendBriefing(int net)
     return 1;
 }
 
+/* Another player's text as it is shown, logged and sent on: its printable
+ * characters, as many as fit. Any bytes arrive, of any length. */
+static void NetShownText(const char *from, char *to, size_t size)
+{
+    size_t length = 0;
+
+    for (; from != NULL && *from != '\0' && length + 1 < size; from++)
+        if ((unsigned char)*from >= ' ' && *from != 0x7f)
+            to[length++] = *from;
+    to[length] = '\0';
+}
+
 static void NetHandleBriefingRequest(int net)
 {
     NetClient *c = &astNetClients[net];
@@ -854,6 +893,8 @@ static void NetQueueClientEvent(const wcnet_Event *event, int net)
 {
     wcnet_Event *copy;
 
+    if (nNetClientEventCount >= NET_EVENTS_QUEUED)
+        return;
     if (nNetClientEventCount == nNetClientEventCap) {
         int cap = nNetClientEventCap ? nNetClientEventCap * 2 : 32;
         wcnet_Event *events = (wcnet_Event *)realloc(pNetClientEvents,
@@ -912,6 +953,10 @@ static void NetMergeClientFrame(int net, const wcnet_Frame *frame, uint64_t fram
     if (frame->has_player_end) {
         int status = frame->player_end.has_state ? frame->player_end.state : 0;
 
+        /* The game's endings, and no other number for its GameFlow. */
+        if (status < ARCADE_STATE_LANDED || status > ARCADE_STATE_QUIT)
+            status = ARCADE_STATE_QUIT;
+
         if (frame->player_end.objective_flags != NULL &&
             frame->player_end.objective_flags->size <= sizeof(c->objectiveFlags)) {
             c->hasObjectiveFlags = 1;
@@ -931,7 +976,9 @@ static void NetMergeClientFrame(int net, const wcnet_Frame *frame, uint64_t fram
         const wcnet_ShipUpdate *su = &frame->update[i];
         NetHealth health;
 
-        if (!su->has_ship_id || (int)su->ship_id != net || !NetSlotInUse(net))
+        /* The guest's own ship, while it is one. */
+        if (!su->has_ship_id || (int)su->ship_id != net || !NetSlotInUse(net) ||
+            aeObjectClass[net] < OBJECT_CLASS_SHIP)
             continue;
         if (su->has_loc && frameNo > c->lastPosition)
             NetMergeClientLocation(net, frameNo, &su->loc);
@@ -945,7 +992,7 @@ static void NetMergeClientFrame(int net, const wcnet_Frame *frame, uint64_t fram
             }
         }
     }
-    for (i = 0; i < frame->event_count; i++) {
+    for (i = 0; i < frame->event_count && i < NET_FRAME_EVENTS; i++) {
         if (frame->event[i].has_fire || frame->event[i].has_damage)
             NetQueueClientEvent(&frame->event[i], net);
     }
@@ -973,8 +1020,7 @@ static int NetDrainClient(int net, int mergeUpdates)
                 return 0;
             }
             c->greeted = 1;
-            if (msg.connect.callsign != NULL)
-                strncpy(c->callsign, msg.connect.callsign, sizeof(c->callsign) - 1);
+            NetShownText(msg.connect.callsign, c->callsign, sizeof(c->callsign));
             c->protocol = msg.connect.has_protocol ? (int)msg.connect.protocol : 1;
             c->leftThisMission = 0;
             if (bNetWithinBriefedMission)
@@ -987,7 +1033,10 @@ static int NetDrainClient(int net, int mergeUpdates)
             if (msg.epoch == nNetEpoch) {
                 double now = SdlNetNowMs();
 
-                if (msg.frame.has_ack && msg.frame.ack > c->acked) {
+                /* An ack is of a frame this host has sent: a later one
+                 * would leave the guest behind for good. */
+                if (msg.frame.has_ack && msg.frame.ack > c->acked &&
+                    msg.frame.ack <= nNetFrameNumber) {
                     c->acked = msg.frame.ack;
                     SdlNetLinkAcked(&c->link, c->acked, msg.frame.ack_delay, now);
                 }
@@ -1024,14 +1073,25 @@ static void NetDrainChat(int net)
     if (got <= 0)
         return;
     if (msg.has_chat && msg.chat.message != NULL) {
+        wcnet_NetworkMessage relay;
+        char text[NET_CHAT_MOST + 1];
         int i;
 
-        SdlNetLog(1, "chat from %s: %s", msg.chat.callsign ? msg.chat.callsign : "?",
-                  msg.chat.message);
-        SdlNetShowChat(msg.chat.callsign, msg.chat.message, (int)msg.chat.ship_id);
+        /* The line goes on as this guest's, whatever its message says: its
+         * ship, its callsign, and no more text than a line has. Ship 0 is
+         * the host, whose name the other guests take from a chat. */
+        NetShownText(msg.chat.message, text, sizeof(text));
+        SdlNetLog(1, "chat from %s: %s", astNetClients[net].callsign, text);
+        SdlNetShowChat(astNetClients[net].callsign, text, net);
+        memset(&relay, 0, sizeof(relay));
+        relay.has_chat = true;
+        relay.chat.message = text;
+        relay.chat.callsign = astNetClients[net].callsign;
+        relay.chat.has_ship_id = true;
+        relay.chat.ship_id = (uint32_t)net;
         for (i = 0; i < NET_SHIP_SLOTS; i++)
             if (i != net && astNetClients[i].stream != NULL && astNetClients[i].greeted)
-                SdlNetSend(astNetClients[i].stream, &msg);
+                SdlNetSend(astNetClients[i].stream, &relay);
     }
     SdlNetFreeMessage(&msg);
 }
@@ -1054,6 +1114,10 @@ static void NetServiceClients(void)
             continue;
         if (!NetDrainClient(i, 0))
             NetDropClient(i, "is gone");
+        /* A guest says who it is at once: one that has not keeps none of
+         * the two seats. */
+        else if (!c->greeted && SdlNetNowMs() - c->connectedAt > NET_INTRODUCTION_MS)
+            NetDropClient(i, "did not introduce itself");
     }
 }
 
@@ -1691,6 +1755,9 @@ static void NetServerReset(void)
         astNetClients[i].hasObjectiveFlags = 0;
         astNetClients[i].seatSpawnFailed = 0;
     }
+    for (i = 0; i < nNetClientEventCount; i++)
+        if (pNetClientEvents[i].has_fire)
+            free(pNetClientEvents[i].fire.gun);
     nNetClientEventCount = 0;
     NetResetPending();
 }
@@ -1702,6 +1769,8 @@ static void NetQueueServerEvent(const wcnet_Event *event)
 {
     wcnet_Event *copy;
 
+    if (nNetServerEventCount >= NET_EVENTS_QUEUED)
+        return;
     if (nNetServerEventCount == nNetServerEventCap) {
         int cap = nNetServerEventCap ? nNetServerEventCap * 2 : 64;
         wcnet_Event *events = (wcnet_Event *)realloc(pNetServerEvents,
@@ -1719,10 +1788,12 @@ static void NetQueueServerEvent(const wcnet_Event *event)
         copy->fire.gun = SdlNetBytes(copy->fire.gun->bytes, copy->fire.gun->size);
     if (copy->has_damage && copy->damage.has_result) {
         NetHealth health;
+        NetHealthStore *store = NULL;
 
-        if (SdlNetParseHealth(&copy->damage.result, &health)) {
-            NetHealthStore *store = (NetHealthStore *)malloc(sizeof(NetHealthStore));
-
+        /* The result's arrays are the message's: copied, or it is dropped. */
+        if (SdlNetParseHealth(&copy->damage.result, &health))
+            store = (NetHealthStore *)malloc(sizeof(NetHealthStore));
+        if (store != NULL) {
             SdlNetFillHealth(&copy->damage.result, store, &health);
         } else {
             copy->damage.has_result = false;
@@ -1784,7 +1855,8 @@ static void NetApplyFrame(const wcnet_Frame *frame, int applyOwnLocation, int ap
     if (frame->has_mission_end) {
         const wcnet_MissionEnd *end = &frame->mission_end;
 
-        if (end->has_game_update) {
+        if (end->has_game_update && end->game_update >= ARCADE_STATE_LANDED &&
+            end->game_update <= ARCADE_STATE_QUIT) {
             nArcadeState = end->game_update;
             nNetLastWrittenStatus = end->game_update;
             NetKeepBytes(end->mission_tree_progress, abNetTree, sizeof(abNetTree),
@@ -1796,7 +1868,8 @@ static void NetApplyFrame(const wcnet_Frame *frame, int applyOwnLocation, int ap
         if (end->has_landed_on_plus_one) {
             int slot = SdlNetToLocal((int)end->landed_on_plus_one - 1);
 
-            if (slot != NET_INVALID_SLOT)
+            /* The landing draws that ship: one that is there. */
+            if (slot > 0 && slot < NET_SHIP_SLOTS && NetSlotInUse(slot))
                 nPlayerCollisionObject = (short)slot;
         }
         if (end->has_victory_points_plus_one)
@@ -1841,7 +1914,7 @@ static void NetApplyFrame(const wcnet_Frame *frame, int applyOwnLocation, int ap
             }
         }
     }
-    for (i = 0; i < frame->event_count; i++)
+    for (i = 0; i < frame->event_count && i < NET_FRAME_EVENTS; i++)
         NetQueueServerEvent(&frame->event[i]);
 }
 
@@ -2165,6 +2238,12 @@ static void NetClientFrameTop(void)
 
 static void NetClientReset(void)
 {
+    int i;
+
+    /* The host's events not yet played belong to the flight that ended. */
+    for (i = 0; i < nNetServerEventCount; i++)
+        NetFreeServerEvent(&pNetServerEvents[i]);
+    nNetServerEventCount = 0;
     NetResetEntities();
     memset(abNetHuman, 0, sizeof(abNetHuman));
     nNetFireCount = 0;
@@ -2264,11 +2343,30 @@ void SdlNetSetHostBodyPilot(int slot)
 /* ------------------------------------------------------------------ */
 /* The game's calls                                                    */
 
+/* Whether the campaign in play has that mission. The game indexes the
+ * campaign's info with both numbers: thirteen series of 90 bytes, each with
+ * its count of missions (four at most) at +2. */
+static int NetMissionExists(uint32_t series, uint32_t mission)
+{
+    return series >= 1 && series <= 13 && mission < 4 &&
+           mission < pMissionCampaignInfo[(series - 1) * 90 + 2];
+}
+
 int SdlNetDirectMission(int *series, int *mission)
 {
     NetReadConfig();
     if (!stNetConfig.enabled || stNetConfig.mission < 0 || stNetConfig.series < 0)
         return 0;
+    /* MIS and SERIES may be a room's host's choice (its lobby's "start"):
+     * numbers a campaign can have, and SdlNetFlyDirectMission asks the
+     * campaign itself. */
+    if (stNetConfig.series < 1 || stNetConfig.series > 13 || stNetConfig.mission > 3) {
+        SdlNetLog(0, "series %d mission %d is not a campaign's: not flown", stNetConfig.series,
+                  stNetConfig.mission);
+        stNetConfig.mission = -1;
+        stNetConfig.series = -1;
+        return 0;
+    }
     if (series != NULL)
         *series = stNetConfig.series;
     if (mission != NULL)
@@ -2286,6 +2384,12 @@ int SdlNetFlyDirectMission(int campaign)
     SdlConfigureAutosave(0);
     StartNewCampaign((short)campaign);
     NetApplyPilotNames();
+    if (!NetMissionExists((uint32_t)stNetConfig.series, (uint32_t)stNetConfig.mission)) {
+        SdlNetLog(0, "this campaign has no series %d mission %d: flying its first",
+                  stNetConfig.series, stNetConfig.mission);
+        stNetConfig.series = 1;
+        stNetConfig.mission = 0;
+    }
     stCampaignState.currentSeries = (signed char)stNetConfig.series;
     stCampaignState.currentMission = (signed char)stNetConfig.mission;
     bCampaignStartupMode = 1;
@@ -2352,6 +2456,29 @@ static void NetServerMissionStarting(void)
             NetSendBriefing(i);
 }
 
+/* The host's briefing: its mission and what it brings to it. 0 when this
+ * campaign has no such mission. */
+static int NetTakeBriefing(const wcnet_ServerSendBriefingStart *briefing)
+{
+    if (!NetMissionExists(briefing->series_id, briefing->mission_id)) {
+        SdlNetLog(0, "the host flies series %u mission %u, which this campaign has not",
+                  (unsigned)briefing->series_id, (unsigned)briefing->mission_id);
+        return 0;
+    }
+    if (briefing->has_rocks)
+        nNetRocks = (int)briefing->rocks;
+    if (briefing->has_wing_bumps)
+        nNetWingBumps = (int)briefing->wing_bumps;
+    SdlNetWriteTree(briefing->mission_tree_progress);
+    bNetHasTree = 0;
+    bNetHasFlags = 0;
+    stCampaignState.currentMission = (signed char)briefing->mission_id;
+    stCampaignState.currentSeries = (signed char)briefing->series_id;
+    SdlNetLog(1, "the host flies series %d mission %d", stCampaignState.currentSeries,
+              stCampaignState.currentMission);
+    return 1;
+}
+
 static void NetClientMissionStarting(void)
 {
     wcnet_NetworkMessage msg;
@@ -2387,17 +2514,8 @@ static void NetClientMissionStarting(void)
     }
     nNetEpoch = msg.epoch;
     nNetFrameNumber = msg.frame_number;
-    if (msg.briefing_start.has_rocks)
-        nNetRocks = (int)msg.briefing_start.rocks;
-    if (msg.briefing_start.has_wing_bumps)
-        nNetWingBumps = (int)msg.briefing_start.wing_bumps;
-    SdlNetWriteTree(msg.briefing_start.mission_tree_progress);
-    bNetHasTree = 0;
-    bNetHasFlags = 0;
-    stCampaignState.currentMission = (signed char)msg.briefing_start.mission_id;
-    stCampaignState.currentSeries = (signed char)msg.briefing_start.series_id;
-    SdlNetLog(1, "the host flies series %d mission %d", stCampaignState.currentSeries,
-              stCampaignState.currentMission);
+    if (!NetTakeBriefing(&msg.briefing_start))
+        NetDrop("the host's mission is not one of this campaign's");
     SdlNetFreeMessage(&msg);
 }
 
@@ -2519,10 +2637,28 @@ static void NetClientMissionEnded(void)
     nNetLastWrittenStatus = 0;
 }
 
+/* A landing that another pilot's ended has no carrier of the game's own
+ * landing check, and the landing draws the ship nPlayerCollisionObject
+ * names: the mission's home ship then, or any ship that is there. */
+static void NetGiveLandingItsCarrier(void)
+{
+    int slot = nPlayerCollisionObject;
+    int i;
+
+    if (nArcadeState != ARCADE_STATE_LANDED ||
+        (slot > 0 && slot < NET_SHIP_SLOTS && NetSlotInUse(slot)))
+        return;
+    slot = find_ship_index(stCurrentMissionHeader.homeMissionShip);
+    for (i = 1; i < NET_SHIP_SLOTS && !(slot > 0 && slot < NET_SHIP_SLOTS && NetSlotInUse(slot)); i++)
+        slot = i;
+    nPlayerCollisionObject = (short)(slot > 0 && slot < NET_SHIP_SLOTS && NetSlotInUse(slot) ? slot : 0);
+}
+
 void SdlNetMissionEnded(void)
 {
     if (!bNetInFlight)
         return;
+    NetGiveLandingItsCarrier();
     if (nNetRole == NET_ROLE_SERVER)
         NetServerMissionEnded();
     else if (nNetRole == NET_ROLE_CLIENT && !bNetAloneThisFlight)
@@ -2730,3 +2866,72 @@ void SdlNetQuit(void)
 {
     NetEndSession();
 }
+
+#ifdef SDL_NET_TESTING
+/* tests/net_fuzz.c: messages taken as the session takes them in flight, with
+ * no link. FROMCLIENT: this machine hosts and the messages are those of the
+ * guest that flies slot 1. Otherwise it is the wingman whose ship the host
+ * calls 1, and the messages are the host's. */
+void SdlNetTestBegin(int fromClient)
+{
+    int i;
+
+    bNetInFlight = 1;
+    bNetFrameSeen = 1;
+    if (fromClient) {
+        nNetRole = NET_ROLE_SERVER;
+        astNetClients[1].inMission = 1;
+        return;
+    }
+    nNetRole = NET_ROLE_CLIENT;
+    nNetOwnNet = 1;
+    NetResetEntities();
+    /* The host's ships where ours stand: its own in our wingman's slot. */
+    anNetToLocal[0] = 1;
+    for (i = 2; i < NET_SHIP_SLOTS; i++)
+        anNetToLocal[i] = i;
+}
+
+void SdlNetTestMessage(wcnet_NetworkMessage *msg)
+{
+    if (nNetRole == NET_ROLE_SERVER) {
+        if (msg->has_frame) {
+            NetMergeClientFrame(1, &msg->frame, ++nNetFrameNumber);
+            NetRunClientEvents();
+        }
+        return;
+    }
+    if (msg->has_briefing_start) {
+        int series = stCampaignState.currentSeries;
+        int mission = stCampaignState.currentMission;
+
+        /* The flight in progress stays the harness's. */
+        NetTakeBriefing(&msg->briefing_start);
+        stCampaignState.currentSeries = (signed char)series;
+        stCampaignState.currentMission = (signed char)mission;
+    }
+    if (msg->has_game)
+        NetApplyStartState(msg);
+    if (msg->has_frame) {
+        NetApplyFrame(&msg->frame, 1, 1);
+        NetApplyPendingHealth();
+        NetRunServerEvents();
+        if (msg->frame.has_mission_end)
+            NetClientMissionEnded();
+    }
+}
+
+void SdlNetTestEnd(void)
+{
+    if (nNetRole == NET_ROLE_SERVER)
+        NetServerReset();
+    else
+        NetClientReset();
+    memset(&astNetClients[1], 0, sizeof(astNetClients[1]));
+    NetResetPending();
+    nNetRole = NET_ROLE_NONE;
+    nNetOwnNet = -1;
+    bNetInFlight = 0;
+    bNetFrameSeen = 0;
+}
+#endif
