@@ -1151,8 +1151,12 @@ void Hall::SignalFrom(uint16_t from, const json &payload)
             if (it == mLinks.end())
                 return;
             json candidate = payload.contains("candidate") ? payload["candidate"] : json();
-            if (it->second.pending)
-                it->second.pending->push_back(candidate);
+            /* (Candidates wait for the offer's answer: a link has a few
+             * dozen at most, and no more than 256 wait.) */
+            if (it->second.pending) {
+                if (it->second.pending->size() < 256)
+                    it->second.pending->push_back(candidate);
+            }
             else if (candidate.is_object())
                 AddCandidate(*it->second.pc, candidate);
         }

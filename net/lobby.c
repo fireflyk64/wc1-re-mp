@@ -346,10 +346,14 @@ static void NetLobbyHello(int seat, int reply)
         settings[0] = ',';
         NetLobbySettings(settings + 1, sizeof(settings) - 1);
     }
+    /* "pw": this game asks for a password (WCPASSWORD); a page whose pilot
+     * has typed none shows its box and says so. Which one is never said. */
     SDL_snprintf(json, sizeof(json),
                  "{\"t\":\"hello\",\"name\":\"%s\",\"flying\":%s,\"reply\":%s,\"game\":\"wc1\","
-                 "\"build\":\"dev\"%s}",
-                 name, bNetLobbyFlying ? "true" : "false", reply ? "true" : "false", settings);
+                 "\"build\":\"dev\"%s%s}",
+                 name, bNetLobbyFlying ? "true" : "false", reply ? "true" : "false",
+                 getenv("WCPASSWORD") != NULL && getenv("WCPASSWORD")[0] != '\0' ? ",\"pw\":true" : "",
+                 settings);
     if (seat < 0)
         NetLobbySendAll(json);
     else

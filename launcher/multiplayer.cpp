@@ -446,6 +446,7 @@ void LauncherMultiplayer::load(const SdlLauncherOptions &options) const
                                static_cast<int>(SDL_LAUNCHER_NET_JOIN)));
     mp.set_net_where(slint::SharedString(options.netWhere));
     mp.set_net_callsign(slint::SharedString(options.netCallsign));
+    mp.set_net_password(slint::SharedString(options.netPassword));
 }
 
 void LauncherMultiplayer::save(SdlLauncherOptions &options) const
@@ -457,6 +458,8 @@ void LauncherMultiplayer::save(SdlLauncherOptions &options) const
                      sizeof(options.netWhere));
     copy_text_option(std::string_view(mp.get_net_callsign()), options.netCallsign,
                      sizeof(options.netCallsign));
+    copy_text_option(std::string_view(mp.get_net_password()), options.netPassword,
+                     sizeof(options.netPassword));
 }
 
 bool LauncherMultiplayer::ready() const

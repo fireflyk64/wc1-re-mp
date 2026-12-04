@@ -348,6 +348,21 @@ typedef struct _wcnet_ServerSendBriefingStart {
     uint32_t wing_bumps; /* WingBumps, as Frame.wing_bumps */
 } wcnet_ServerSendBriefingStart;
 
+/* A room's or a TCP game's password (WCPASSWORD), when it has one: the first
+ message each side sends on a link, before any of the game's.  A side with
+ a password takes nothing from a link until this has come with the same
+ one, and closes a link whose first message is another or whose password
+ differs; a side with none closes a link that brings one (the other side
+ would take nothing from it).  Sent as it is: it keeps strangers out of a
+ game, and is no secret from whoever carries the link. */
+typedef struct _wcnet_Auth {
+    char *password;
+    /* Sent, with no password, by a side about to close the link over it: the
+ other side's was missing or not the same. */
+    bool has_refused;
+    bool refused;
+} wcnet_Auth;
+
 typedef struct _wcnet_NetworkMessage {
     bool has_connect;
     wcnet_Connect connect;
@@ -363,6 +378,8 @@ typedef struct _wcnet_NetworkMessage {
     uint64_t frame_number;
     bool has_chat;
     wcnet_Chat chat;
+    bool has_auth;
+    wcnet_Auth auth;
     /* handshake */
     bool has_start_briefing_req;
     wcnet_ClientStartBriefingReq start_briefing_req;
@@ -408,6 +425,7 @@ extern "C" {
 
 
 
+
 /* Initializer values for message structs */
 #define wcnet_FixedVector_init_default           {0, 0, 0}
 #define wcnet_Vector_init_default                {0, 0, 0}
@@ -429,7 +447,8 @@ extern "C" {
 #define wcnet_ClientStartBriefingReq_init_default {0}
 #define wcnet_Chat_init_default                  {NULL, false, 0, NULL}
 #define wcnet_ServerSendBriefingStart_init_default {false, 0, NULL, false, 0, false, 0, false, 0}
-#define wcnet_NetworkMessage_init_default        {false, wcnet_Connect_init_default, false, wcnet_Game_init_default, false, wcnet_Frame_init_default, false, wcnet_ClientStartMissionReq_init_default, false, 0, false, 0, false, wcnet_Chat_init_default, false, wcnet_ClientStartBriefingReq_init_default, false, wcnet_ServerSendBriefingStart_init_default}
+#define wcnet_Auth_init_default                  {NULL, false, 0}
+#define wcnet_NetworkMessage_init_default        {false, wcnet_Connect_init_default, false, wcnet_Game_init_default, false, wcnet_Frame_init_default, false, wcnet_ClientStartMissionReq_init_default, false, 0, false, 0, false, wcnet_Chat_init_default, false, wcnet_Auth_init_default, false, wcnet_ClientStartBriefingReq_init_default, false, wcnet_ServerSendBriefingStart_init_default}
 #define wcnet_FixedVector_init_zero              {0, 0, 0}
 #define wcnet_Vector_init_zero                   {0, 0, 0}
 #define wcnet_Location_init_zero                 {false, wcnet_FixedVector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, 0}
@@ -450,7 +469,8 @@ extern "C" {
 #define wcnet_ClientStartBriefingReq_init_zero   {0}
 #define wcnet_Chat_init_zero                     {NULL, false, 0, NULL}
 #define wcnet_ServerSendBriefingStart_init_zero  {false, 0, NULL, false, 0, false, 0, false, 0}
-#define wcnet_NetworkMessage_init_zero           {false, wcnet_Connect_init_zero, false, wcnet_Game_init_zero, false, wcnet_Frame_init_zero, false, wcnet_ClientStartMissionReq_init_zero, false, 0, false, 0, false, wcnet_Chat_init_zero, false, wcnet_ClientStartBriefingReq_init_zero, false, wcnet_ServerSendBriefingStart_init_zero}
+#define wcnet_Auth_init_zero                     {NULL, false, 0}
+#define wcnet_NetworkMessage_init_zero           {false, wcnet_Connect_init_zero, false, wcnet_Game_init_zero, false, wcnet_Frame_init_zero, false, wcnet_ClientStartMissionReq_init_zero, false, 0, false, 0, false, wcnet_Chat_init_zero, false, wcnet_Auth_init_zero, false, wcnet_ClientStartBriefingReq_init_zero, false, wcnet_ServerSendBriefingStart_init_zero}
 
 /* Field tags (for use in manual encoding/decoding) */
 #define wcnet_FixedVector_x_tag                  1
@@ -546,6 +566,8 @@ extern "C" {
 #define wcnet_ServerSendBriefingStart_series_id_tag 3
 #define wcnet_ServerSendBriefingStart_rocks_tag  4
 #define wcnet_ServerSendBriefingStart_wing_bumps_tag 6
+#define wcnet_Auth_password_tag                  1
+#define wcnet_Auth_refused_tag                   2
 #define wcnet_NetworkMessage_connect_tag         1
 #define wcnet_NetworkMessage_game_tag            2
 #define wcnet_NetworkMessage_frame_tag           3
@@ -553,6 +575,7 @@ extern "C" {
 #define wcnet_NetworkMessage_epoch_tag           5
 #define wcnet_NetworkMessage_frame_number_tag    6
 #define wcnet_NetworkMessage_chat_tag            7
+#define wcnet_NetworkMessage_auth_tag            8
 #define wcnet_NetworkMessage_start_briefing_req_tag 16
 #define wcnet_NetworkMessage_briefing_start_tag  17
 
@@ -751,6 +774,12 @@ X(a, STATIC,   OPTIONAL, UINT32,   wing_bumps,        6)
 #define wcnet_ServerSendBriefingStart_CALLBACK NULL
 #define wcnet_ServerSendBriefingStart_DEFAULT NULL
 
+#define wcnet_Auth_FIELDLIST(X, a) \
+X(a, POINTER,  OPTIONAL, STRING,   password,          1) \
+X(a, STATIC,   OPTIONAL, BOOL,     refused,           2)
+#define wcnet_Auth_CALLBACK NULL
+#define wcnet_Auth_DEFAULT NULL
+
 #define wcnet_NetworkMessage_FIELDLIST(X, a) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  connect,           1) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  game,              2) \
@@ -759,6 +788,7 @@ X(a, STATIC,   OPTIONAL, MESSAGE,  start_mission_req,   4) \
 X(a, STATIC,   OPTIONAL, UINT32,   epoch,             5) \
 X(a, STATIC,   OPTIONAL, UINT64,   frame_number,      6) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  chat,              7) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  auth,              8) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  start_briefing_req,  16) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  briefing_start,   17)
 #define wcnet_NetworkMessage_CALLBACK NULL
@@ -768,6 +798,7 @@ X(a, STATIC,   OPTIONAL, MESSAGE,  briefing_start,   17)
 #define wcnet_NetworkMessage_frame_MSGTYPE wcnet_Frame
 #define wcnet_NetworkMessage_start_mission_req_MSGTYPE wcnet_ClientStartMissionReq
 #define wcnet_NetworkMessage_chat_MSGTYPE wcnet_Chat
+#define wcnet_NetworkMessage_auth_MSGTYPE wcnet_Auth
 #define wcnet_NetworkMessage_start_briefing_req_MSGTYPE wcnet_ClientStartBriefingReq
 #define wcnet_NetworkMessage_briefing_start_MSGTYPE wcnet_ServerSendBriefingStart
 
@@ -791,6 +822,7 @@ extern const pb_msgdesc_t wcnet_ClientStartMissionReq_msg;
 extern const pb_msgdesc_t wcnet_ClientStartBriefingReq_msg;
 extern const pb_msgdesc_t wcnet_Chat_msg;
 extern const pb_msgdesc_t wcnet_ServerSendBriefingStart_msg;
+extern const pb_msgdesc_t wcnet_Auth_msg;
 extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
 
 /* Defines for backwards compatibility with code written before nanopb-0.4.0 */
@@ -814,6 +846,7 @@ extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
 #define wcnet_ClientStartBriefingReq_fields &wcnet_ClientStartBriefingReq_msg
 #define wcnet_Chat_fields &wcnet_Chat_msg
 #define wcnet_ServerSendBriefingStart_fields &wcnet_ServerSendBriefingStart_msg
+#define wcnet_Auth_fields &wcnet_Auth_msg
 #define wcnet_NetworkMessage_fields &wcnet_NetworkMessage_msg
 
 /* Maximum encoded size of messages (where known) */
@@ -829,6 +862,7 @@ extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
 /* wcnet_Game_size depends on runtime parameters */
 /* wcnet_Chat_size depends on runtime parameters */
 /* wcnet_ServerSendBriefingStart_size depends on runtime parameters */
+/* wcnet_Auth_size depends on runtime parameters */
 /* wcnet_NetworkMessage_size depends on runtime parameters */
 #define WCNET_WC1_PB_H_MAX_SIZE                  wcnet_Location_size
 #define wcnet_AutoPilotEvent_size                20

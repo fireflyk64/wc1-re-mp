@@ -49,7 +49,7 @@ KEEP_TYPES = [
     "Spawn", "Despawn", "ShipUpdate", "GameState", "AutoPilotState",
     "AutoPilotEvent", "Event", "MissionEnd", "PlayerEnd", "Frame", "Connect",
     "Game", "ClientStartMissionReq", "ClientStartBriefingReq", "Chat",
-    "ServerSendBriefingStart", "NetworkMessage",
+    "ServerSendBriefingStart", "Auth", "NetworkMessage",
 ]
 
 # Fields of those messages that only Wing Commander II, RetroVega or other
@@ -248,6 +248,9 @@ def main():
                         help="the dosbox3d commit to copy (default %(default)s)")
     parser.add_argument("--check", action="store_true",
                         help="report differences and write nothing")
+    parser.add_argument("--no-page", action="store_true",
+                        help="leave web/ as it is: the protocol and the rooms' contract only "
+                             "(the page's patches follow dosbox3d's page at their own pace)")
     args = parser.parse_args()
 
     repo = args.dosbox3d
@@ -265,11 +268,12 @@ def main():
     wanted.update(tree(wclobby, "wclobby/include/", WCLOBBY_OUT, {}))
 
     # The browser's: the rooms' library, and the page.
-    for rel, data in page.page_files(lambda path: git(repo, "show", f"{commit}:{path}").decode()).items():
-        wanted[ROOT / rel] = data
+    if not args.no_page:
+        for rel, data in page.page_files(lambda path: git(repo, "show", f"{commit}:{path}").decode()).items():
+            wanted[ROOT / rel] = data
 
     stale = []
-    for out_dir in (WCLOBBY_OUT, ROOT / "web/page"):
+    for out_dir in (WCLOBBY_OUT,) if args.no_page else (WCLOBBY_OUT, ROOT / "web/page"):
         if out_dir.exists():
             stale += [p for p in out_dir.rglob("*") if p.is_file() and p not in wanted]
     changed = [p for p, data in sorted(wanted.items())

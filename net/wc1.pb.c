@@ -66,6 +66,9 @@ PB_BIND(wcnet_Chat, wcnet_Chat, AUTO)
 PB_BIND(wcnet_ServerSendBriefingStart, wcnet_ServerSendBriefingStart, AUTO)
 
 
+PB_BIND(wcnet_Auth, wcnet_Auth, AUTO)
+
+
 PB_BIND(wcnet_NetworkMessage, wcnet_NetworkMessage, 2)
 
 
