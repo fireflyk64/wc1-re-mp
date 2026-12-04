@@ -37,6 +37,10 @@ endif
 
 NANOPB_CPPFLAGS = -I$(WC1_MP)/third_party/nanopb -DPB_ENABLE_MALLOC=1
 $(MODERN_NET_OBJS): MODERN_CPPFLAGS += $(NANOPB_CPPFLAGS)
+# The fuzzer's way into the session (tests/net_fuzz.c).
+ifeq ($(MODERN_FUZZING),1)
+$(MODERN_NET_OBJS): MODERN_CPPFLAGS += -DSDL_NET_TESTING=1
+endif
 
 $(MODERN_NET_OBJS): $(MODERN_OUT_DIR)/obj/mp/%.o: $(WC1_MP)/%.c | modern-check-deps
 	@mkdir -p $(dir $@)
