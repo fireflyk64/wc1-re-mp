@@ -127,6 +127,9 @@ int SdlNetApplyLauncherOptions(const SdlLauncherOptions *options)
         if (!SdlSetNetVariable("SERIES", series) || !SdlSetNetVariable("MIS", mission))
             return 0;
     }
+    /* A password is one launch's, never saved: given here, it is the game's. */
+    if (options->netPassword[0] != '\0' && !SdlSetNetVariable("WCPASSWORD", options->netPassword))
+        return 0;
     if (SdlOptionGiven(options, SDL_OPTION_FIELD(netCallsign)) ||
         (options->netMode != SDL_LAUNCHER_NET_ALONE && options->netCallsign[0] != '\0' &&
          !SdlNetVariableSet("WCCALLSIGN")))
@@ -160,6 +163,13 @@ int SdlNetLauncherArgument(const char *argument, SdlLauncherOptions *options)
     } else if (strcmp(argument, "--host-game") == 0) {
         options->netMode = SDL_LAUNCHER_NET_HOST;
         SdlMarkOptionGiven(options, SDL_OPTION_FIELD(netMode));
+    } else if (strncmp(argument, "--password=", 11) == 0) {
+        if (!SdlCopyNetArgument(argument + 11, options->netPassword,
+                                sizeof(options->netPassword))) {
+            fprintf(stderr, "Invalid password (up to %d printable characters)\n",
+                    SDL_LAUNCHER_NET_PASSWORD_CAPACITY - 1);
+            return -1;
+        }
     } else if (strncmp(argument, "--callsign=", 11) == 0) {
         if (!SdlCopyNetArgument(argument + 11, options->netCallsign,
                                 sizeof(options->netCallsign))) {

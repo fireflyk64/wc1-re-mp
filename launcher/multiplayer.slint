@@ -82,6 +82,8 @@ export global Multiplayer {
     in-out property <int> net-mode;
     in-out property <string> net-where;
     in-out property <string> net-callsign;
+    // A co-op game's password, for this launch: empty for none.
+    in-out property <string> net-password;
     out property <bool> net-needs-where: self.net-mode == 1 || self.net-mode == 3;
     out property <bool> net-ready: !self.net-needs-where || self.net-where != "";
     // The room joined here before the game, as dosbox3d's page has it: who
@@ -201,6 +203,20 @@ export component MultiplayerTab inherits VerticalBox {
                         && !Multiplayer.room-busy && !Multiplayer.hall-busy;
                     placeholder-text: @tr("LauncherWindow" => "The pilot's own");
                     text <=> Multiplayer.net-callsign;
+                }
+
+                // Only the games given the same one fly together; empty,
+                // the default, asks for none. Not kept between launches.
+                Text {
+                    text: @tr("LauncherWindow" => "Password");
+                    vertical-alignment: center;
+                }
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    enabled: Multiplayer.net-mode != 0;
+                    placeholder-text: @tr("LauncherWindow" => "None");
+                    text <=> Multiplayer.net-password;
                 }
             }
 

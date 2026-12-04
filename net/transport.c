@@ -66,6 +66,7 @@ static int NetSocketError(void)
 /* What a stream's unread messages may hold in memory, decoded: a repeated
  * entry of two bytes on the wire is a whole struct here. */
 #define NET_QUEUED_MOST ((size_t)64 << 20)
+#define NET_PASSWORD_MOST 64
 #define NET_QUEUE_LIMIT 1024
 #define NET_BEST_EFFORT_KEPT 64
 
@@ -85,6 +86,12 @@ struct NetStream {
     size_t rxSize;
     size_t rxCap;
     size_t queued; /* the memory of the messages in the queues */
+    /* The game's password (WCPASSWORD), when it has one: ours goes before
+     * our first message on a link, and nothing is taken from the link until
+     * the other side's has come, the same (wc1.proto: Auth). */
+    char password[NET_PASSWORD_MOST + 1];
+    int authSent;
+    int authSeen;
 #ifdef SDL_NET_LOBBY
     wclobby_t *room;
     uint16_t player;
@@ -241,6 +248,49 @@ static int NetIsPageMessage(const unsigned char *data, size_t size)
            data[2] == 0x4C && data[3] == 0x01;
 }
 
+static int NetSendMessage(NetStream *stream, const wcnet_NetworkMessage *msg, int bestEffort);
+
+/* The password's part of a message that has come: 1 when the message is the
+ * game's to take. The other side's password is its first message, when this
+ * side has one; a link that brings another, or none, is told and closed, and
+ * so is one that brings a password this side has not. */
+static int NetTakeAuth(NetStream *stream, const wcnet_NetworkMessage *msg, int bestEffort)
+{
+    int ok;
+
+    if (bestEffort)
+        return stream->authSeen && !msg->has_auth;
+    if (msg->has_auth && msg->auth.has_refused && msg->auth.refused) {
+        SdlNetLog(0, "wrong password: the other side has another than ours%s",
+                  stream->password[0] == '\0' ? " (we gave none)" : "");
+        SdlNetNotice("Wrong password for this game");
+        stream->dead = 1;
+        return 0;
+    }
+    ok = msg->has_auth ? stream->password[0] != '\0' && msg->auth.password != NULL &&
+                             strcmp(msg->auth.password, stream->password) == 0
+                       : stream->authSeen;
+    if (!ok) {
+        wcnet_NetworkMessage refusal;
+
+        memset(&refusal, 0, sizeof(refusal));
+        refusal.has_auth = true;
+        refusal.auth.has_refused = true;
+        refusal.auth.refused = true;
+        stream->authSent = 1;
+        NetSendMessage(stream, &refusal, 0);
+        SdlNetLog(0, msg->has_auth ? "wrong password from the other side: closing the link"
+                                   : "no password from the other side, and ours is set: closing the link");
+        stream->dead = 1;
+        return 0;
+    }
+    if (msg->has_auth) {
+        stream->authSeen = 1;
+        return 0;
+    }
+    return 1;
+}
+
 static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size,
                        int bestEffort)
 {
@@ -268,6 +318,11 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
                       PB_GET_ERROR(&in));
             stream->dead = 1;
         }
+        return;
+    }
+    if (!NetTakeAuth(stream, msg, bestEffort)) {
+        SdlNetFreeMessage(msg);
+        free(msg);
         return;
     }
     cost = NetMessageCost(msg, size);
@@ -447,6 +502,16 @@ static int NetSendMessage(NetStream *stream, const wcnet_NetworkMessage *msg,
 
     if (stream == NULL || stream->dead)
         return -1;
+    if (!stream->authSent && stream->password[0] != '\0' && !msg->has_auth) {
+        wcnet_NetworkMessage auth;
+
+        stream->authSent = 1;
+        memset(&auth, 0, sizeof(auth));
+        auth.has_auth = true;
+        auth.auth.password = stream->password;
+        if (NetSendMessage(stream, &auth, 0) != 0)
+            return -1;
+    }
     if (!pb_get_encoded_size(&size, wcnet_NetworkMessage_fields, msg) ||
         size == 0 || size > NET_MAX_MESSAGE)
         return bestEffort ? 0 : -1;
@@ -558,8 +623,13 @@ static NetStream *NetNewStream(void)
     NetStream *stream = (NetStream *)calloc(1, sizeof(NetStream));
 
     if (stream != NULL) {
+        const char *password = getenv("WCPASSWORD");
+
         stream->sock = NET_BAD_SOCKET;
         stream->seat = -1;
+        if (password != NULL)
+            SDL_strlcpy(stream->password, password, sizeof(stream->password));
+        stream->authSeen = stream->password[0] == '\0';
     }
     return stream;
 }
