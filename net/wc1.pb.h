@@ -335,6 +335,22 @@ typedef struct _wcnet_Chat {
     char *callsign;
 } wcnet_Chat;
 
+/* Where a pilot is in its game (RetroVega's rvWhere: the bar, the briefing, flying, ...), out of band like chat:
+ a pilot sends its own when it changes and every few seconds, the host relays a guest's to the others with its
+ player number, and the host's says whether its mission has begun (a guest's briefing door opens then).
+ In every game of the session (WC1, WC2, RetroVega) it is also the link's sign of life: it goes every few seconds
+ whatever the game is doing, so a side that has had one from the other knows that side is still there while its
+ game stands still, and waits for it as long as they come (wcnet_session.cpp: kQuietMostMs). */
+typedef struct _wcnet_Presence {
+    bool has_player;
+    uint32_t player; /* whose (the host's 0; set by the host when it relays) */
+    /* That pilot's game stands still in the flight (paused, a menu, a scene of its own): the others say so while they
+ wait for it. */
+    bool has_paused;
+    bool paused;
+    char *callsign; /* whose, as the host knows it (set by the host: its own, or a guest's it relays) */
+} wcnet_Presence;
+
 typedef struct _wcnet_ServerSendBriefingStart {
     bool has_mission_id;
     uint32_t mission_id;
@@ -385,6 +401,8 @@ typedef struct _wcnet_NetworkMessage {
     wcnet_ClientStartBriefingReq start_briefing_req;
     bool has_briefing_start;
     wcnet_ServerSendBriefingStart briefing_start;
+    bool has_presence;
+    wcnet_Presence presence;
 } wcnet_NetworkMessage;
 
 
@@ -426,6 +444,7 @@ extern "C" {
 
 
 
+
 /* Initializer values for message structs */
 #define wcnet_FixedVector_init_default           {0, 0, 0}
 #define wcnet_Vector_init_default                {0, 0, 0}
@@ -446,9 +465,10 @@ extern "C" {
 #define wcnet_ClientStartMissionReq_init_default {0}
 #define wcnet_ClientStartBriefingReq_init_default {0}
 #define wcnet_Chat_init_default                  {NULL, false, 0, NULL}
+#define wcnet_Presence_init_default              {false, 0, false, 0, NULL}
 #define wcnet_ServerSendBriefingStart_init_default {false, 0, NULL, false, 0, false, 0, false, 0}
 #define wcnet_Auth_init_default                  {NULL, false, 0}
-#define wcnet_NetworkMessage_init_default        {false, wcnet_Connect_init_default, false, wcnet_Game_init_default, false, wcnet_Frame_init_default, false, wcnet_ClientStartMissionReq_init_default, false, 0, false, 0, false, wcnet_Chat_init_default, false, wcnet_Auth_init_default, false, wcnet_ClientStartBriefingReq_init_default, false, wcnet_ServerSendBriefingStart_init_default}
+#define wcnet_NetworkMessage_init_default        {false, wcnet_Connect_init_default, false, wcnet_Game_init_default, false, wcnet_Frame_init_default, false, wcnet_ClientStartMissionReq_init_default, false, 0, false, 0, false, wcnet_Chat_init_default, false, wcnet_Auth_init_default, false, wcnet_ClientStartBriefingReq_init_default, false, wcnet_ServerSendBriefingStart_init_default, false, wcnet_Presence_init_default}
 #define wcnet_FixedVector_init_zero              {0, 0, 0}
 #define wcnet_Vector_init_zero                   {0, 0, 0}
 #define wcnet_Location_init_zero                 {false, wcnet_FixedVector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, wcnet_Vector_init_zero, false, 0}
@@ -468,9 +488,10 @@ extern "C" {
 #define wcnet_ClientStartMissionReq_init_zero    {0}
 #define wcnet_ClientStartBriefingReq_init_zero   {0}
 #define wcnet_Chat_init_zero                     {NULL, false, 0, NULL}
+#define wcnet_Presence_init_zero                 {false, 0, false, 0, NULL}
 #define wcnet_ServerSendBriefingStart_init_zero  {false, 0, NULL, false, 0, false, 0, false, 0}
 #define wcnet_Auth_init_zero                     {NULL, false, 0}
-#define wcnet_NetworkMessage_init_zero           {false, wcnet_Connect_init_zero, false, wcnet_Game_init_zero, false, wcnet_Frame_init_zero, false, wcnet_ClientStartMissionReq_init_zero, false, 0, false, 0, false, wcnet_Chat_init_zero, false, wcnet_Auth_init_zero, false, wcnet_ClientStartBriefingReq_init_zero, false, wcnet_ServerSendBriefingStart_init_zero}
+#define wcnet_NetworkMessage_init_zero           {false, wcnet_Connect_init_zero, false, wcnet_Game_init_zero, false, wcnet_Frame_init_zero, false, wcnet_ClientStartMissionReq_init_zero, false, 0, false, 0, false, wcnet_Chat_init_zero, false, wcnet_Auth_init_zero, false, wcnet_ClientStartBriefingReq_init_zero, false, wcnet_ServerSendBriefingStart_init_zero, false, wcnet_Presence_init_zero}
 
 /* Field tags (for use in manual encoding/decoding) */
 #define wcnet_FixedVector_x_tag                  1
@@ -561,6 +582,9 @@ extern "C" {
 #define wcnet_Chat_message_tag                   1
 #define wcnet_Chat_ship_id_tag                   2
 #define wcnet_Chat_callsign_tag                  3
+#define wcnet_Presence_player_tag                1
+#define wcnet_Presence_paused_tag                4
+#define wcnet_Presence_callsign_tag              5
 #define wcnet_ServerSendBriefingStart_mission_id_tag 1
 #define wcnet_ServerSendBriefingStart_mission_tree_progress_tag 2
 #define wcnet_ServerSendBriefingStart_series_id_tag 3
@@ -578,6 +602,7 @@ extern "C" {
 #define wcnet_NetworkMessage_auth_tag            8
 #define wcnet_NetworkMessage_start_briefing_req_tag 16
 #define wcnet_NetworkMessage_briefing_start_tag  17
+#define wcnet_NetworkMessage_presence_tag        20
 
 /* Struct field encoding specification for nanopb */
 #define wcnet_FixedVector_FIELDLIST(X, a) \
@@ -765,6 +790,13 @@ X(a, POINTER,  OPTIONAL, STRING,   callsign,          3)
 #define wcnet_Chat_CALLBACK NULL
 #define wcnet_Chat_DEFAULT NULL
 
+#define wcnet_Presence_FIELDLIST(X, a) \
+X(a, STATIC,   OPTIONAL, UINT32,   player,            1) \
+X(a, STATIC,   OPTIONAL, BOOL,     paused,            4) \
+X(a, POINTER,  OPTIONAL, STRING,   callsign,          5)
+#define wcnet_Presence_CALLBACK NULL
+#define wcnet_Presence_DEFAULT NULL
+
 #define wcnet_ServerSendBriefingStart_FIELDLIST(X, a) \
 X(a, STATIC,   OPTIONAL, UINT32,   mission_id,        1) \
 X(a, POINTER,  OPTIONAL, BYTES,    mission_tree_progress,   2) \
@@ -790,7 +822,8 @@ X(a, STATIC,   OPTIONAL, UINT64,   frame_number,      6) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  chat,              7) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  auth,              8) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  start_briefing_req,  16) \
-X(a, STATIC,   OPTIONAL, MESSAGE,  briefing_start,   17)
+X(a, STATIC,   OPTIONAL, MESSAGE,  briefing_start,   17) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  presence,         20)
 #define wcnet_NetworkMessage_CALLBACK NULL
 #define wcnet_NetworkMessage_DEFAULT NULL
 #define wcnet_NetworkMessage_connect_MSGTYPE wcnet_Connect
@@ -801,6 +834,7 @@ X(a, STATIC,   OPTIONAL, MESSAGE,  briefing_start,   17)
 #define wcnet_NetworkMessage_auth_MSGTYPE wcnet_Auth
 #define wcnet_NetworkMessage_start_briefing_req_MSGTYPE wcnet_ClientStartBriefingReq
 #define wcnet_NetworkMessage_briefing_start_MSGTYPE wcnet_ServerSendBriefingStart
+#define wcnet_NetworkMessage_presence_MSGTYPE wcnet_Presence
 
 extern const pb_msgdesc_t wcnet_FixedVector_msg;
 extern const pb_msgdesc_t wcnet_Vector_msg;
@@ -821,6 +855,7 @@ extern const pb_msgdesc_t wcnet_Game_msg;
 extern const pb_msgdesc_t wcnet_ClientStartMissionReq_msg;
 extern const pb_msgdesc_t wcnet_ClientStartBriefingReq_msg;
 extern const pb_msgdesc_t wcnet_Chat_msg;
+extern const pb_msgdesc_t wcnet_Presence_msg;
 extern const pb_msgdesc_t wcnet_ServerSendBriefingStart_msg;
 extern const pb_msgdesc_t wcnet_Auth_msg;
 extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
@@ -845,6 +880,7 @@ extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
 #define wcnet_ClientStartMissionReq_fields &wcnet_ClientStartMissionReq_msg
 #define wcnet_ClientStartBriefingReq_fields &wcnet_ClientStartBriefingReq_msg
 #define wcnet_Chat_fields &wcnet_Chat_msg
+#define wcnet_Presence_fields &wcnet_Presence_msg
 #define wcnet_ServerSendBriefingStart_fields &wcnet_ServerSendBriefingStart_msg
 #define wcnet_Auth_fields &wcnet_Auth_msg
 #define wcnet_NetworkMessage_fields &wcnet_NetworkMessage_msg
@@ -861,6 +897,7 @@ extern const pb_msgdesc_t wcnet_NetworkMessage_msg;
 /* wcnet_Connect_size depends on runtime parameters */
 /* wcnet_Game_size depends on runtime parameters */
 /* wcnet_Chat_size depends on runtime parameters */
+/* wcnet_Presence_size depends on runtime parameters */
 /* wcnet_ServerSendBriefingStart_size depends on runtime parameters */
 /* wcnet_Auth_size depends on runtime parameters */
 /* wcnet_NetworkMessage_size depends on runtime parameters */

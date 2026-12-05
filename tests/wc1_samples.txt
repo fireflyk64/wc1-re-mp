@@ -39,6 +39,9 @@ epoch: 1 frame_number: 12 frame { flying: false }
 ## chat
 chat { message: "Form on my wing" ship_id: 1 callsign: "Maniac" }
 
+## presence
+presence { player: 1 paused: true callsign: "Maniac" }
+
 ## foreign_frame foreign
 epoch: 1 frame_number: 13 frame { update { ship_id: 1 cloak: 1 } manned_turret: 2 event { cloak { ship_id: 2 on: true } } event { taunt { ship_id: 3 } } }
 

@@ -2,6 +2,7 @@
  * handshake, the frame exchange at each flight frame's top, the shared
  * endings and the score. Network ids are the host's ship slots. */
 #include "wc1.h"
+#include "graphics/screenshot.h"
 #include "net/lobby.h"
 #include "net/net.h"
 #include "net/net_internal.h"
@@ -36,14 +37,18 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
 #define NET_CHAT_MOST 256
 /* How long a connection may take to send its Connect. */
 #define NET_INTRODUCTION_MS 30000.0
-/* A flight waits for a guest that is behind, but not for good: one that has
- * held the host five minutes more than it has let the game run is dropped.
- * A wingman flies on alone when its host has sent nothing for five. */
-#define NET_HOLD_MOST_MS 300000.0
-#define NET_HOST_QUIET_MOST_MS 300000.0
-/* The host looks at least once a frame while it flies: a longer gap is its
- * own stop (a scene, the machine asleep), not a guest's. */
-#define NET_HOLD_GAP_MS 1000.0
+/* Each side sends a Presence every NET_PRESENCE_EVERY_MS whatever its game
+ * is doing, saying whether its game stands still in the flight (its loop's
+ * top not run for NET_STILL_MS). A side that has had one from the other
+ * waits for it as long as they come, and says it is paused while its game
+ * stands still; one that has sent nothing for NET_QUIET_MOST_MS has gone
+ * with its link up. From an older build, which sends none, a flight waits
+ * NET_OLD_QUIET_MOST_MS. */
+#define NET_PRESENCE_EVERY_MS 3000.0
+#define NET_STILL_MS 2000.0
+#define NET_PAUSED_FRESH_MS 9000.0
+#define NET_QUIET_MOST_MS 30000.0
+#define NET_OLD_QUIET_MOST_MS 300000.0
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
@@ -88,11 +93,19 @@ typedef struct NetClient {
     int objectiveFlagCount;
     int seatSpawnFailed;
     int fps;
-    double heldMs;
-    double heldCheckedAt;
-    int holding;
+    /* Its Presence: whether one has come, and whether its game stands
+     * still, as of when. */
+    int keepsAlive;
+    int paused;
+    double pausedAt;
     NetLink link;
 } NetClient;
+
+typedef struct NetPeerPresence {
+    char callsign[32];
+    int paused;
+    double at;
+} NetPeerPresence;
 
 typedef struct NetPendingUpdate {
     wcnet_ShipUpdate pb;
@@ -195,6 +208,8 @@ static int abNetHuman[NET_SHIP_SLOTS];
 static uint64_t nNetLastServerFrame;
 static double fNetLastServerFrameAt;
 static double fNetLastServerFrameMs = -1.0;
+static int bNetHostKeepsAlive;
+static NetPeerPresence astNetPeers[NET_SHIP_SLOTS];
 static uint64_t nNetLastPosition;
 static int nNetPaceFps;
 static NetPendingHealth astNetPendingHealth[NET_SHIP_SLOTS * 4];
@@ -632,12 +647,60 @@ static void NetApplyPilotNames(void)
 
 
 static int bNetWaiting;
+/* When the flight loop's top last ran, or a wait of the session's held the
+ * game; and our Presence as last sent. */
+static double fNetLoopAt;
+static int bNetPresencePaused;
+static double fNetPresenceAt;
 
-/* Waits pump the host's events so the window stays alive. */
+static int NetGameStandsStill(void)
+{
+    return bNetInFlight && bNetFrameSeen && SdlNetNowMs() - fNetLoopAt > NET_STILL_MS;
+}
+
+/* Our Presence, when our game comes to stand still or flies again and every
+ * NET_PRESENCE_EVERY_MS: the host's to every guest, a guest's to the host. */
+static void NetPresenceTick(void)
+{
+    wcnet_NetworkMessage msg;
+    char callsign[14];
+    double now = SdlNetNowMs();
+    int paused = NetGameStandsStill();
+    int i;
+
+    if (paused == bNetPresencePaused && now - fNetPresenceAt < NET_PRESENCE_EVERY_MS)
+        return;
+    if (paused != bNetPresencePaused)
+        SdlNetLog(1, "our game %s", paused ? "stands still: the others are told we have paused"
+                                           : "flies again");
+    bNetPresencePaused = paused;
+    fNetPresenceAt = now;
+    memset(&msg, 0, sizeof(msg));
+    msg.has_presence = true;
+    msg.presence.has_paused = true;
+    msg.presence.paused = paused != 0;
+    if (nNetRole == NET_ROLE_SERVER) {
+        strncpy(callsign, NetCallsign(), sizeof(callsign) - 1);
+        callsign[sizeof(callsign) - 1] = '\0';
+        msg.presence.has_player = true;
+        msg.presence.player = 0;
+        msg.presence.callsign = callsign;
+        for (i = 0; i < NET_SHIP_SLOTS; i++)
+            if (astNetClients[i].stream != NULL && astNetClients[i].greeted)
+                SdlNetSend(astNetClients[i].stream, &msg);
+    } else if (nNetRole == NET_ROLE_CLIENT && pNetServer != NULL && bNetSentConnect && !bNetDead) {
+        SdlNetSend(pNetServer, &msg);
+    }
+}
+
+/* Waits pump the host's events so the window stays alive, and keep the
+ * link's sign of life going: the game waits, it has not paused. */
 static void NetIdle(NetStream *stream, int ms)
 {
     int waiting = bNetWaiting;
 
+    fNetLoopAt = SdlNetNowMs();
+    NetPresenceTick();
     bNetWaiting = 1;
     SdlPumpEventsWhileWaiting();
     bNetWaiting = waiting;
@@ -705,6 +768,8 @@ static void NetEndSession(void)
     nNetRole = NET_ROLE_NONE;
     bNetDead = 0;
     bNetSentConnect = 0;
+    bNetHostKeepsAlive = 0;
+    memset(astNetPeers, 0, sizeof(astNetPeers));
 }
 
 static int NetSendConnect(void)
@@ -1132,6 +1197,29 @@ static void NetDrainChat(int net)
         for (i = 0; i < NET_SHIP_SLOTS; i++)
             if (i != net && astNetClients[i].stream != NULL && astNetClients[i].greeted)
                 SdlNetSend(astNetClients[i].stream, &relay);
+    } else if (msg.has_presence) {
+        NetClient *c = &astNetClients[net];
+        wcnet_NetworkMessage relay;
+        int paused = msg.presence.has_paused && msg.presence.paused;
+        int i;
+
+        /* Its sign of life, and whether its game stands still: the other
+         * guests have it as the host knows the guest. */
+        if (paused != c->paused)
+            SdlNetLog(1, "player %d's game %s", net, paused ? "stands still: paused" : "flies again");
+        c->keepsAlive = 1;
+        c->paused = paused;
+        c->pausedAt = SdlNetNowMs();
+        memset(&relay, 0, sizeof(relay));
+        relay.has_presence = true;
+        relay.presence.has_player = true;
+        relay.presence.player = (uint32_t)net;
+        relay.presence.has_paused = true;
+        relay.presence.paused = paused != 0;
+        relay.presence.callsign = c->callsign;
+        for (i = 0; i < NET_SHIP_SLOTS; i++)
+            if (i != net && astNetClients[i].stream != NULL && astNetClients[i].greeted)
+                SdlNetSend(astNetClients[i].stream, &relay);
     }
     SdlNetFreeMessage(&msg);
 }
@@ -1522,9 +1610,6 @@ static int NetSendStartState(int net)
     }
     c->inMission = 1;
     c->startSentAt = SdlNetNowMs();
-    c->heldMs = 0;
-    c->heldCheckedAt = 0;
-    c->holding = 0;
     SdlNetLinkReset(&c->link);
     c->fps = -1;
     c->leftThisMission = 0;
@@ -1623,28 +1708,21 @@ void SdlNetQuietLinks(void)
     SdlNetLinkQuiet(&stNetServerLink, now, 5000.0);
 }
 
-/* The time a guest holds the host's flight, less the time it lets it run. */
-static int NetHeldTooLong(NetClient *c, int behind, double now)
-{
-    if (c->heldCheckedAt > 0 && now - c->heldCheckedAt < NET_HOLD_GAP_MS) {
-        c->heldMs += c->holding ? now - c->heldCheckedAt : c->heldCheckedAt - now;
-        if (c->heldMs < 0)
-            c->heldMs = 0;
-    }
-    c->heldCheckedAt = now;
-    c->holding = behind;
-    return c->heldMs > NET_HOLD_MOST_MS;
-}
-
-static int NetClientsBehind(void)
+/* Whether the flight waits for guests that are behind; note says which is
+ * paused, if one is. A guest that has gone quiet is left behind. What has
+ * come is taken first: a stop of the host's own (the machine asleep) finds
+ * the guests' messages waiting. */
+static int NetClientsBehind(char *note, size_t noteSize)
 {
     double now = SdlNetNowMs();
     int i;
     int waiting = 0;
 
+    note[0] = '\0';
     for (i = 0; i < NET_SHIP_SLOTS; i++) {
         NetClient *c = &astNetClients[i];
-        int behind;
+        const char *name = c->callsign[0] != '\0' ? c->callsign : "A wingman";
+        double most = c->keepsAlive ? NET_QUIET_MOST_MS : NET_OLD_QUIET_MOST_MS;
 
         if (c->stream == NULL || !c->greeted || !c->inMission)
             continue;
@@ -1652,17 +1730,21 @@ static int NetClientsBehind(void)
             NetDropClient(i, "is gone");
             continue;
         }
-        behind = NetBehind(c);
-        if (NetHeldTooLong(c, behind, now)) {
+        NetDrainChat(i);
+        if (!NetBehind(c))
+            continue;
+        if (now - SdlNetStreamHeardAt(c->stream) > most) {
             char line[64];
 
-            SDL_snprintf(line, sizeof(line), "%s held the game too long",
-                         c->callsign[0] != '\0' ? c->callsign : "A wingman");
+            SDL_snprintf(line, sizeof(line), "%s has sent nothing for %s", name,
+                         c->keepsAlive ? "30 seconds" : "five minutes");
             SdlNetNotice(line);
-            NetDropClient(i, "held the game too long: flying on without it");
-        } else if (behind) {
-            waiting = 1;
+            NetDropClient(i, "has sent nothing for too long: flying on without it");
+            continue;
         }
+        if (!waiting && c->paused && now - c->pausedAt < NET_PAUSED_FRESH_MS)
+            SDL_snprintf(note, noteSize, "%s paused", name);
+        waiting = 1;
     }
     return waiting;
 }
@@ -1793,9 +1875,13 @@ static void NetServerExchange(int serverOnlyFlush)
     NetModeTick();
     {
         double waitStart = SdlNetNowMs();
+        char note[64];
 
-        while (NetClientsBehind())
+        while (NetClientsBehind(note, sizeof(note))) {
+            SdlShowWaitNote(note);
             NetIdle(NULL, 2);
+        }
+        SdlShowWaitNote(NULL);
         bNetHostWaited = SdlNetNowMs() - waitStart > 5.0;
     }
     NetRunClientEvents();
@@ -2164,19 +2250,69 @@ static void NetPollClientChat(void)
     if (msg.has_chat && msg.chat.message != NULL) {
         NetNoteHostCallsign(&msg.chat);
         SdlNetShowChat(msg.chat.callsign, msg.chat.message, (int)msg.chat.ship_id);
+    } else if (msg.has_presence) {
+        /* Another pilot's: whether its game stands still. The host's own is
+         * its sign of life; a guest's comes relayed by the host. */
+        int player = msg.presence.has_player ? (int)msg.presence.player : 0;
+
+        if (player == 0)
+            bNetHostKeepsAlive = 1;
+        if (player >= 0 && player < NET_SHIP_SLOTS) {
+            NetShownText(msg.presence.callsign, astNetPeers[player].callsign,
+                         sizeof(astNetPeers[player].callsign));
+            astNetPeers[player].paused = msg.presence.has_paused && msg.presence.paused;
+            astNetPeers[player].at = SdlNetNowMs();
+        }
     }
     SdlNetFreeMessage(&msg);
 }
 
+/* Who the guest's wait is for, when that pilot's game stands still: "" when
+ * none is. */
+static const char *NetPausedNote(void)
+{
+    static char note[64];
+    double now = SdlNetNowMs();
+    int i;
+
+    for (i = 0; i < NET_SHIP_SLOTS; i++) {
+        const NetPeerPresence *p = &astNetPeers[i];
+
+        if (p->paused && now - p->at < NET_PAUSED_FRESH_MS) {
+            SDL_snprintf(note, sizeof(note), "%s paused",
+                         p->callsign[0] != '\0' ? p->callsign : i == 0 ? "The host" : "A wingman");
+            return note;
+        }
+    }
+    return "";
+}
+
 /* Whether a wait for the host that began at since has gone on too long:
- * the link is then dropped, and the flight goes on alone. */
+ * the link is then dropped, and the flight goes on alone. A host that
+ * keeps the link alive has gone quiet when nothing at all has come from it
+ * for NET_QUIET_MOST_MS; an older one, with no frame since since for
+ * NET_OLD_QUIET_MOST_MS. What has come is taken before this is asked. */
 static int NetHostTooQuiet(double since)
 {
-    if (SdlNetNowMs() - since <= NET_HOST_QUIET_MOST_MS)
+    double now = SdlNetNowMs();
+
+    if (bNetHostKeepsAlive ? now - SdlNetStreamHeardAt(pNetServer) <= NET_QUIET_MOST_MS
+                           : now - since <= NET_OLD_QUIET_MOST_MS)
         return 0;
-    SdlNetNotice("The host has sent nothing for five minutes: flying on alone");
-    NetDrop("the host has sent nothing for five minutes");
+    SdlNetNotice(bNetHostKeepsAlive ? "The host has sent nothing for 30 seconds: flying on alone"
+                                    : "The host has sent nothing for five minutes: flying on alone");
+    NetDrop(bNetHostKeepsAlive ? "the host has sent nothing for 30 seconds"
+                               : "the host has sent nothing for five minutes");
     return 1;
+}
+
+/* A moment of a guest's wait for the host's frame: what has come is taken,
+ * and the picture says who is paused, if anyone is. */
+static void NetClientWaitIdle(void)
+{
+    NetPollClientChat();
+    SdlShowWaitNote(NetPausedNote());
+    NetIdle(pNetServer, 2);
 }
 
 static int NetWaitStartState(void)
@@ -2318,14 +2454,15 @@ static void NetClientFrameTop(void)
         if (!NetTakeServerFrames() && fNetLastServerFrameMs >= 0 &&
             SdlNetNowMs() - fNetLastServerFrameMs > silence) {
             while (!bNetDead && !NetTakeServerFrames() && !NetHostTooQuiet(fNetLastServerFrameMs))
-                NetIdle(pNetServer, 2);
+                NetClientWaitIdle();
         }
     } else {
         double since = SdlNetNowMs();
 
         while (!bNetDead && !NetTakeServerFrames() && !NetHostTooQuiet(since))
-            NetIdle(pNetServer, 2);
+            NetClientWaitIdle();
     }
+    SdlShowWaitNote(NULL);
     if (bNetDead)
         return;
     NetRunServerEvents();
@@ -2638,6 +2775,7 @@ void SdlNetFrameTop(void)
 {
     if (!bNetInFlight || nTrainSimActive != 0)
         return;
+    fNetLoopAt = SdlNetNowMs();
     if (nNetRole != NET_ROLE_NONE)
         SdlNetFrameRules(NetCallsign());
     bNetFrameSeen = 1;
@@ -2883,6 +3021,7 @@ void SdlNetTick(void)
         return;
     next = now + 50.0;
     bNetWaiting = 1;
+    NetPresenceTick();
     if (nNetRole == NET_ROLE_SERVER)
         NetServiceClients();
     else if (!bNetDead)

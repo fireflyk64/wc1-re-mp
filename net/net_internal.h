@@ -49,6 +49,9 @@ void SdlNetDropBestEffort(NetStream *stream);
 void SdlNetWait(NetStream *stream, int ms);
 int SdlNetStreamOpen(const NetStream *stream);
 int SdlNetStreamSeat(const NetStream *stream);
+/* When a message of the game's last came on the stream (SdlNetNowMs; when
+ * it was opened, before one has). */
+double SdlNetStreamHeardAt(const NetStream *stream);
 void SdlNetCloseStream(NetStream *stream);
 void SdlNetFreeMessage(wcnet_NetworkMessage *msg);
 

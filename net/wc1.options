@@ -14,5 +14,6 @@ wcnet.Connect.callsign                               type:FT_POINTER
 wcnet.Connect.lastname                               type:FT_POINTER
 wcnet.Chat.message                                   type:FT_POINTER
 wcnet.Chat.callsign                                  type:FT_POINTER
+wcnet.Presence.callsign                              type:FT_POINTER
 wcnet.ServerSendBriefingStart.mission_tree_progress  type:FT_POINTER
 wcnet.Auth.password                                  type:FT_POINTER

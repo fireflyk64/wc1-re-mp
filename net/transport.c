@@ -96,6 +96,7 @@ struct NetStream {
     char password[NET_PASSWORD_MOST + 1];
     int authSent;
     int authSeen;
+    double heardAt; /* when a message last came, any of the game's */
 #ifdef SDL_NET_LOBBY
     wclobby_t *room;
     uint16_t player;
@@ -391,6 +392,7 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
         free(msg);
         return;
     }
+    stream->heardAt = SdlNetNowMs();
     if (bestEffort) {
         NetQueuePush(stream, &stream->bestEffort, msg, cost, NET_BEST_EFFORT_KEPT);
     } else if (stream->queues[NetCategory(msg)].count < NET_QUEUE_LIMIT) {
@@ -682,6 +684,11 @@ int SdlNetStreamSeat(const NetStream *stream)
     return stream != NULL ? stream->seat : -1;
 }
 
+double SdlNetStreamHeardAt(const NetStream *stream)
+{
+    return stream != NULL ? stream->heardAt : 0.0;
+}
+
 static NetStream *NetNewStream(void)
 {
     NetStream *stream = (NetStream *)calloc(1, sizeof(NetStream));
@@ -691,6 +698,7 @@ static NetStream *NetNewStream(void)
 
         stream->sock = NET_BAD_SOCKET;
         stream->seat = -1;
+        stream->heardAt = SdlNetNowMs();
         if (password != NULL)
             SDL_strlcpy(stream->password, password, sizeof(stream->password));
         stream->authSeen = stream->password[0] == '\0';

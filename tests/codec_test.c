@@ -150,8 +150,14 @@ static void CheckValues(void)
         CHECK(msg.frame.event_count == 2);
         pb_release(wcnet_NetworkMessage_fields, &msg);
     }
+    if (Find("presence", &msg)) {
+        CHECK(msg.has_presence && msg.presence.player == 1 && msg.presence.paused);
+        CHECK(msg.presence.callsign != NULL && strcmp(msg.presence.callsign, "Maniac") == 0);
+        pb_release(wcnet_NetworkMessage_fields, &msg);
+    }
     if (Find("foreign_presence", &msg)) {
         CHECK(!msg.has_frame && !msg.has_chat);
+        CHECK(msg.has_presence && msg.presence.player == 1 && !msg.presence.has_paused);
         pb_release(wcnet_NetworkMessage_fields, &msg);
     }
 }

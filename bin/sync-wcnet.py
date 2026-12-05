@@ -49,7 +49,7 @@ KEEP_TYPES = [
     "Spawn", "Despawn", "ShipUpdate", "GameState", "AutoPilotState",
     "AutoPilotEvent", "Event", "MissionEnd", "PlayerEnd", "Frame", "Connect",
     "Game", "ClientStartMissionReq", "ClientStartBriefingReq", "Chat",
-    "ServerSendBriefingStart", "Auth", "NetworkMessage",
+    "Presence", "ServerSendBriefingStart", "Auth", "NetworkMessage",
 ]
 
 # Fields of those messages that only Wing Commander II, RetroVega or other
@@ -65,6 +65,7 @@ DROP_FIELDS = {
         "player_mission_ship",
     },
     "NetworkMessage": {"restart_choice"},
+    "Presence": {"place", "briefed"},
 }
 
 SCALARS = {

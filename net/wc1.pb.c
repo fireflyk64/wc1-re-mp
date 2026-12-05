@@ -63,6 +63,9 @@ PB_BIND(wcnet_ClientStartBriefingReq, wcnet_ClientStartBriefingReq, AUTO)
 PB_BIND(wcnet_Chat, wcnet_Chat, AUTO)
 
 
+PB_BIND(wcnet_Presence, wcnet_Presence, AUTO)
+
+
 PB_BIND(wcnet_ServerSendBriefingStart, wcnet_ServerSendBriefingStart, AUTO)
 
 
