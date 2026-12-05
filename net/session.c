@@ -26,11 +26,21 @@
 #define NET_FRAME_EVENTS 4096
 #define NET_EVENTS_QUEUED 16384
 typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
+/* The guests' shots and hits the host plays in one frame; the rest wait for
+ * the next. Each makes an event or two of the host's, so the host's frame
+ * stays well within what a guest takes (transport.c), and its own spawns
+ * and removals within NET_EVENTS_KEPT. */
+#define NET_RELAYED_EVENTS 1024
 /* A chat line's text as it is shown, logged and relayed: longer than the
  * pages' own chat lines (200 characters). */
 #define NET_CHAT_MOST 256
 /* How long a connection may take to send its Connect. */
 #define NET_INTRODUCTION_MS 30000.0
+/* A flight waits for a guest that is behind, but not for good: one that has
+ * held the host two minutes more than it has let the game run is dropped.
+ * A wingman flies on alone when its host has sent nothing for five. */
+#define NET_HOLD_MOST_MS 120000.0
+#define NET_HOST_QUIET_MOST_MS 300000.0
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
@@ -75,6 +85,9 @@ typedef struct NetClient {
     int objectiveFlagCount;
     int seatSpawnFailed;
     int fps;
+    double heldMs;
+    double heldCheckedAt;
+    int holding;
     NetLink link;
 } NetClient;
 
@@ -156,9 +169,15 @@ static struct {
     int frames;
     int before[NET_SHIP_SLOTS];
 } stNetSeatSpawn;
-static wcnet_Event *pNetClientEvents;
+typedef struct NetClientEvent {
+    wcnet_Event pb;
+    int net;
+} NetClientEvent;
+
+static NetClientEvent *pNetClientEvents;
 static int nNetClientEventCount;
 static int nNetClientEventCap;
+static int anNetClientEventsFrom[NET_SHIP_SLOTS];
 
 /* A wingman's. */
 static NetStream *pNetServer;
@@ -413,11 +432,13 @@ static NetClient *NetClientForSlot(int slot)
     return c;
 }
 
+/* Another human's ship: a seat counts while a ship is in it, and an empty
+ * slot or another object there is the game's to fly, fire and remove. */
 int SdlNetIsRemotePlayerSlot(int slot)
 {
     int net;
 
-    if (slot <= 0 || slot >= NET_SHIP_SLOTS)
+    if (slot <= 0 || slot >= NET_SHIP_SLOTS || aeObjectClass[slot] != OBJECT_CLASS_SHIP)
         return 0;
     if (nNetRole == NET_ROLE_SERVER) {
         NetClient *c = NetClientForSlot(slot);
@@ -889,23 +910,31 @@ static void NetHandleBriefingRequest(int net)
     }
 }
 
+/* A guest's shot or hit, for the next frames. Each guest has its share of
+ * the queue; a hit of nothing (which a guest's game does not report) is
+ * dropped. */
 static void NetQueueClientEvent(const wcnet_Event *event, int net)
 {
     wcnet_Event *copy;
 
-    if (nNetClientEventCount >= NET_EVENTS_QUEUED)
+    if (event->has_damage && event->damage.quantity == 0)
+        return;
+    if (nNetClientEventCount >= NET_EVENTS_QUEUED ||
+        anNetClientEventsFrom[net] >= NET_EVENTS_QUEUED / NET_ALLOWED_IDS)
         return;
     if (nNetClientEventCount == nNetClientEventCap) {
         int cap = nNetClientEventCap ? nNetClientEventCap * 2 : 32;
-        wcnet_Event *events = (wcnet_Event *)realloc(pNetClientEvents,
-                                                     (size_t)cap * sizeof(wcnet_Event));
+        NetClientEvent *events = (NetClientEvent *)realloc(pNetClientEvents,
+                                                           (size_t)cap * sizeof(NetClientEvent));
 
         if (events == NULL)
             return;
         pNetClientEvents = events;
         nNetClientEventCap = cap;
     }
-    copy = &pNetClientEvents[nNetClientEventCount++];
+    pNetClientEvents[nNetClientEventCount].net = net;
+    anNetClientEventsFrom[net]++;
+    copy = &pNetClientEvents[nNetClientEventCount++].pb;
     *copy = *event;
     /* The gun record is copied out of the message, which is freed. */
     if (copy->has_fire) {
@@ -923,14 +952,22 @@ static void NetQueueClientEvent(const wcnet_Event *event, int net)
 
 static void NetRunClientEvents(void)
 {
+    int count = nNetClientEventCount < NET_RELAYED_EVENTS ? nNetClientEventCount
+                                                          : NET_RELAYED_EVENTS;
     int i;
 
-    for (i = 0; i < nNetClientEventCount; i++) {
-        SdlNetReplayEvent(&pNetClientEvents[i], 1);
-        if (pNetClientEvents[i].has_fire)
-            free(pNetClientEvents[i].fire.gun);
+    for (i = 0; i < count; i++) {
+        NetClientEvent *e = &pNetClientEvents[i];
+
+        SdlNetReplayEvent(&e->pb, 1);
+        if (e->pb.has_fire)
+            free(e->pb.fire.gun);
+        anNetClientEventsFrom[e->net]--;
     }
-    nNetClientEventCount = 0;
+    nNetClientEventCount -= count;
+    if (nNetClientEventCount > 0)
+        memmove(pNetClientEvents, pNetClientEvents + count,
+                (size_t)nNetClientEventCount * sizeof(NetClientEvent));
 }
 
 static void NetMergeClientLocation(int net, uint64_t frameNo, const wcnet_Location *loc)
@@ -1112,6 +1149,7 @@ static void NetServiceClients(void)
             NetDrainChat(i);
         if (c->inMission && bNetInFlight)
             continue;
+        SdlNetDropBestEffort(c->stream);
         if (!NetDrainClient(i, 0))
             NetDropClient(i, "is gone");
         /* A guest says who it is at once: one that has not keeps none of
@@ -1481,6 +1519,9 @@ static int NetSendStartState(int net)
     }
     c->inMission = 1;
     c->startSentAt = SdlNetNowMs();
+    c->heldMs = 0;
+    c->heldCheckedAt = 0;
+    c->holding = 0;
     SdlNetLinkReset(&c->link);
     c->fps = -1;
     c->leftThisMission = 0;
@@ -1579,20 +1620,46 @@ void SdlNetQuietLinks(void)
     SdlNetLinkQuiet(&stNetServerLink, now, 5000.0);
 }
 
+/* The time a guest holds the host's flight, less the time it lets it run. */
+static int NetHeldTooLong(NetClient *c, int behind, double now)
+{
+    if (c->heldCheckedAt > 0) {
+        c->heldMs += c->holding ? now - c->heldCheckedAt : c->heldCheckedAt - now;
+        if (c->heldMs < 0)
+            c->heldMs = 0;
+    }
+    c->heldCheckedAt = now;
+    c->holding = behind;
+    return c->heldMs > NET_HOLD_MOST_MS;
+}
+
 static int NetClientsBehind(void)
 {
+    double now = SdlNetNowMs();
     int i;
     int waiting = 0;
 
     for (i = 0; i < NET_SHIP_SLOTS; i++) {
         NetClient *c = &astNetClients[i];
+        int behind;
 
         if (c->stream == NULL || !c->greeted || !c->inMission)
             continue;
-        if (!NetDrainClient(i, 1))
+        if (!NetDrainClient(i, 1)) {
             NetDropClient(i, "is gone");
-        else if (NetBehind(c))
+            continue;
+        }
+        behind = NetBehind(c);
+        if (NetHeldTooLong(c, behind, now)) {
+            char line[64];
+
+            SDL_snprintf(line, sizeof(line), "%s held the game too long",
+                         c->callsign[0] != '\0' ? c->callsign : "A wingman");
+            SdlNetNotice(line);
+            NetDropClient(i, "held the game too long: flying on without it");
+        } else if (behind) {
             waiting = 1;
+        }
     }
     return waiting;
 }
@@ -1756,9 +1823,10 @@ static void NetServerReset(void)
         astNetClients[i].seatSpawnFailed = 0;
     }
     for (i = 0; i < nNetClientEventCount; i++)
-        if (pNetClientEvents[i].has_fire)
-            free(pNetClientEvents[i].fire.gun);
+        if (pNetClientEvents[i].pb.has_fire)
+            free(pNetClientEvents[i].pb.fire.gun);
     nNetClientEventCount = 0;
+    memset(anNetClientEventsFrom, 0, sizeof(anNetClientEventsFrom));
     NetResetPending();
 }
 
@@ -1814,6 +1882,7 @@ static void NetRunServerEvents(void)
 {
     int i;
 
+    SdlNetStartReplays();
     for (i = 0; i < nNetServerEventCount; i++) {
         SdlNetReplayEvent(&pNetServerEvents[i], 0);
         NetFreeServerEvent(&pNetServerEvents[i]);
@@ -2030,7 +2099,9 @@ static void NetNoteHostCallsign(const wcnet_Chat *chat)
 
 /* On a wingman the host's body wears a wingman's face (Iceman by default):
  * it bears the host's callsign, the pilot's own coming back as the flight
- * ends, before the debriefing and the save. */
+ * ends, before the debriefing and the save. The callsign is another player's
+ * bytes, and the game expands a '$' in a radio line: printable ASCII but
+ * that goes in. */
 static void NetLeaderNameTick(void)
 {
     static int calls;
@@ -2048,9 +2119,12 @@ static void NetLeaderNameTick(void)
     pilot = acShipRating[slot];
     if (pilot < 0 || pilot > 7 || apWingmanPilotsList[pilot] == NULL)
         return;
-    for (i = 0; i < 13 && wanted[i] != '\0'; i++)
-        name[i] = (char)SDL_toupper((unsigned char)wanted[i]);
-    name[i] = '\0';
+    memset(name, 0, sizeof(name));
+    for (i = 0; *wanted != '\0' && i < 13; wanted++)
+        if (*wanted >= ' ' && *wanted <= '~' && *wanted != '$')
+            name[i++] = (char)SDL_toupper((unsigned char)*wanted);
+    if (i == 0)
+        return;
     record = apWingmanPilotsList[pilot];
     if (nNetRenamedPilot != pilot) {
         if (nNetRenamedPilot >= 0)
@@ -2076,6 +2150,8 @@ static void NetPollClientChat(void)
     wcnet_NetworkMessage msg;
     int got = SdlNetPoll(pNetServer, NET_CAT_CHAT, &msg);
 
+    if (!bNetInFlight || nNetMode != NET_MODE_HIGH)
+        SdlNetDropBestEffort(pNetServer);
     if (got < 0) {
         NetDrop("lost the host");
         return;
@@ -2089,8 +2165,21 @@ static void NetPollClientChat(void)
     SdlNetFreeMessage(&msg);
 }
 
+/* Whether a wait for the host that began at since has gone on too long:
+ * the link is then dropped, and the flight goes on alone. */
+static int NetHostTooQuiet(double since)
+{
+    if (SdlNetNowMs() - since <= NET_HOST_QUIET_MOST_MS)
+        return 0;
+    SdlNetNotice("The host has sent nothing for five minutes: flying on alone");
+    NetDrop("the host has sent nothing for five minutes");
+    return 1;
+}
+
 static int NetWaitStartState(void)
 {
+    double since = SdlNetNowMs();
+
     while (!bNetHaveStartState && !bNetDead) {
         wcnet_NetworkMessage msg;
         int got = SdlNetPoll(pNetServer, NET_CAT_GAME, &msg);
@@ -2100,6 +2189,8 @@ static int NetWaitStartState(void)
             return 0;
         }
         if (got == 0) {
+            if (NetHostTooQuiet(since))
+                return 0;
             NetPollClientChat();
             NetIdle(pNetServer, 5);
             continue;
@@ -2223,11 +2314,13 @@ static void NetClientFrameTop(void)
         NetTakePositions();
         if (!NetTakeServerFrames() && fNetLastServerFrameMs >= 0 &&
             SdlNetNowMs() - fNetLastServerFrameMs > silence) {
-            while (!bNetDead && !NetTakeServerFrames())
+            while (!bNetDead && !NetTakeServerFrames() && !NetHostTooQuiet(fNetLastServerFrameMs))
                 NetIdle(pNetServer, 2);
         }
     } else {
-        while (!bNetDead && !NetTakeServerFrames())
+        double since = SdlNetNowMs();
+
+        while (!bNetDead && !NetTakeServerFrames() && !NetHostTooQuiet(since))
             NetIdle(pNetServer, 2);
     }
     if (bNetDead)
@@ -2611,7 +2704,6 @@ static void NetClientMissionEnded(void)
 {
     pb_bytes_array_t *bytes;
 
-    NetLeaderNameRestore();
     NetLiven();
     bNetWithinBriefedMission = 0;
     if (!bNetDead) {
@@ -2658,6 +2750,8 @@ void SdlNetMissionEnded(void)
 {
     if (!bNetInFlight)
         return;
+    /* Also after a flight finished alone, the host gone. */
+    NetLeaderNameRestore();
     NetGiveLandingItsCarrier();
     if (nNetRole == NET_ROLE_SERVER)
         NetServerMissionEnded();

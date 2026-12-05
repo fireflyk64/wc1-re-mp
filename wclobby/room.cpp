@@ -273,9 +273,11 @@ std::unique_ptr<Room> Room::Join(const wclobby_options_t &opts, std::string &err
         connect.tokenFile = opts.token_path;
     connect.caCertificates = RootCertificates();
     std::unique_ptr<Room> room(new Room());
+    /* Not only LobbyError: what the server and the room's peers send is
+     * parsed on the way in, and nothing of theirs may end the program. */
     try {
         room->mGame = lobbylink::P2PGame::connect(connect);
-    } catch (const lobbylink::LobbyError &e) {
+    } catch (const std::exception &e) {
         error = e.what();
         return nullptr;
     }
@@ -400,7 +402,7 @@ void Room::SendLoop(uint16_t to)
         lock.unlock();
         try {
             mGame->sendReliable(to, reinterpret_cast<const uint8_t *>(data.data()), data.size());
-        } catch (const lobbylink::LobbyError &e) {
+        } catch (const std::exception &e) {
             Log(LOG_ERROR, "send to player " + std::to_string(to) + " failed: " + e.what());
             Update([&](Board &b) { b.LinkGone(to, "send failed"); });
         }
@@ -415,7 +417,7 @@ void Room::SendBestEffort(uint16_t to, const std::string &data)
     /* (Dropped when the channel is not open or its buffer is full: the contract.) */
     try {
         mGame->sendBestEffort(to, reinterpret_cast<const uint8_t *>(data.data()), data.size());
-    } catch (const lobbylink::LobbyError &) {
+    } catch (const std::exception &) {
     }
 }
 

@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include <SDL.h>
+#include <pb_common.h>
 #include <pb_decode.h>
 #include <pb_encode.h>
 
@@ -51,11 +52,10 @@ static int NetSocketError(void)
 #include "wclobby.h"
 #endif
 
-/* The largest message sent, which the framing's 23 bits of length hold. */
-#define NET_MAX_MESSAGE ((1 << 23) - 1)
-/* The largest message taken. The game's own are a few kilobytes at most (a
- * start state: ten ships and their events); this is far more, and far less
- * than the 8 MiB a frame can announce or the 16 MiB a room carries. */
+/* The largest message sent or taken. The game's own are a few kilobytes at
+ * most (a start state: ten ships and their events); this is far more, and
+ * far less than the 8 MiB a frame can announce or the 16 MiB a room carries.
+ * One the other side would refuse is not sent. */
 #define NET_MESSAGE_MOST (1 << 20)
 /* A TCP frame's header: a best-effort bit and 23 bits of length. */
 #define NET_FRAME_HEADER 3
@@ -66,6 +66,10 @@ static int NetSocketError(void)
 /* What a stream's unread messages may hold in memory, decoded: a repeated
  * entry of two bytes on the wire is a whole struct here. */
 #define NET_QUEUED_MOST ((size_t)64 << 20)
+/* What malloc keeps beside each block, about. */
+#define NET_BLOCK_COST 16
+/* Message types nest four deep; a peer's bytes may claim more. */
+#define NET_NESTING_MOST 8
 #define NET_PASSWORD_MOST 64
 #define NET_QUEUE_LIMIT 1024
 #define NET_BEST_EFFORT_KEPT 64
@@ -170,19 +174,67 @@ void SdlNetFreeMessage(wcnet_NetworkMessage *msg)
     memset(msg, 0, sizeof(*msg));
 }
 
-/* What a decoded message holds in memory, about: its bytes on the wire and
- * its frames' repeated entries. */
-static size_t NetMessageCost(const wcnet_NetworkMessage *msg, size_t wireSize)
+/* What decoding a message would allocate, worked out from its bytes before
+ * any of it is: every array entry, string and bytes field that nanopb keeps
+ * behind a pointer, at every depth. 0 when the bytes do not parse. */
+static int NetDecodeCost(const pb_msgdesc_t *desc, pb_istream_t *in, int depth, size_t *cost)
 {
-    size_t cost = sizeof(*msg) + wireSize;
+    /* The iterator's base, never read: the largest of the messages. */
+    static wcnet_NetworkMessage scratch;
 
-    if (msg->has_frame)
-        cost += msg->frame.update_count * sizeof(wcnet_ShipUpdate) +
-                msg->frame.event_count * sizeof(wcnet_Event);
-    if (msg->has_game && msg->game.has_starting_state)
-        cost += msg->game.starting_state.update_count * sizeof(wcnet_ShipUpdate) +
-                msg->game.starting_state.event_count * sizeof(wcnet_Event);
-    return cost;
+    if (depth > NET_NESTING_MOST)
+        return 0;
+    while (in->bytes_left > 0) {
+        pb_field_iter_t field;
+        pb_wire_type_t wire;
+        uint32_t tag;
+        uint32_t length;
+        bool eof;
+        int pointer;
+
+        if (!pb_decode_tag(in, &wire, &tag, &eof))
+            return 0;
+        if (!pb_field_iter_begin(&field, desc, &scratch) || !pb_field_iter_find(&field, tag)) {
+            if (!pb_skip_field(in, wire))
+                return 0;
+            continue;
+        }
+        pointer = PB_ATYPE(field.type) == PB_ATYPE_POINTER;
+        if (wire != PB_WT_STRING) {
+            /* A scalar; behind a pointer, one more array entry. */
+            if (pointer)
+                *cost += field.data_size + NET_BLOCK_COST;
+            if (!pb_skip_field(in, wire))
+                return 0;
+            continue;
+        }
+        if (PB_LTYPE_IS_SUBMSG(field.type)) {
+            pb_istream_t sub;
+            int ok;
+
+            if (pointer)
+                *cost += field.data_size + NET_BLOCK_COST;
+            if (!pb_make_string_substream(in, &sub))
+                return 0;
+            ok = NetDecodeCost(field.submsg_desc, &sub, depth + 1, cost);
+            if (!pb_close_string_substream(in, &sub) || !ok)
+                return 0;
+            continue;
+        }
+        if (!pb_decode_varint32(in, &length) || length > in->bytes_left)
+            return 0;
+        if (pointer) {
+            /* A string or bytes field, or a packed array: an entry takes at
+             * least one byte. */
+            if (PB_HTYPE(field.type) == PB_HTYPE_REPEATED)
+                *cost += (size_t)length * field.data_size + NET_BLOCK_COST;
+            else
+                *cost += PB_BYTES_ARRAY_T_ALLOCSIZE(length) + 1 + NET_BLOCK_COST;
+        }
+        if (!pb_read(in, NULL, length))
+            return 0;
+    }
+    return 1;
 }
 
 static wcnet_NetworkMessage *NetQueuePop(NetStream *stream, NetQueue *queue)
@@ -296,13 +348,30 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
 {
     wcnet_NetworkMessage *msg;
     pb_istream_t in;
-    size_t cost;
+    size_t cost = sizeof(*msg);
 
     if (size == 0 || NetIsPageMessage(data, size))
         return;
     if (size > NET_MESSAGE_MOST) {
         SdlNetLog(0, "a message of %lu bytes, more than any of the game's: closing the link",
                   (unsigned long)size);
+        stream->dead = 1;
+        return;
+    }
+    /* Best-effort messages may be lost, and the oldest are to make room; a
+     * peer that sends what does not parse, or more than is kept unread, loses
+     * its link. All is weighed before anything is decoded. */
+    in = pb_istream_from_buffer(data, size);
+    if (!NetDecodeCost(wcnet_NetworkMessage_fields, &in, 0, &cost)) {
+        SdlNetLog(0, "a message that does not parse: closing the link");
+        stream->dead = 1;
+        return;
+    }
+    while (bestEffort && stream->bestEffort.count > 0 &&
+           stream->queued + cost > NET_QUEUED_MOST)
+        NetQueueDrop(stream, &stream->bestEffort);
+    if (stream->queued + cost > NET_QUEUED_MOST) {
+        SdlNetLog(0, "more unread messages than are kept: closing the link");
         stream->dead = 1;
         return;
     }
@@ -313,11 +382,8 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
     if (!pb_decode(&in, wcnet_NetworkMessage_fields, msg)) {
         SdlNetFreeMessage(msg);
         free(msg);
-        if (!bestEffort) {
-            SdlNetLog(0, "a message that does not parse (%s): closing the link",
-                      PB_GET_ERROR(&in));
-            stream->dead = 1;
-        }
+        SdlNetLog(0, "a message that does not parse (%s): closing the link", PB_GET_ERROR(&in));
+        stream->dead = 1;
         return;
     }
     if (!NetTakeAuth(stream, msg, bestEffort)) {
@@ -325,25 +391,16 @@ static void NetDeliver(NetStream *stream, const unsigned char *data, size_t size
         free(msg);
         return;
     }
-    cost = NetMessageCost(msg, size);
-    /* Best-effort messages may be lost, and the oldest are; the others may
-     * not, and a peer that sends more than is kept unread loses its link. */
-    while (bestEffort && stream->bestEffort.count > 0 &&
-           stream->queued + cost > NET_QUEUED_MOST)
-        NetQueueDrop(stream, &stream->bestEffort);
-    if (stream->queued + cost > NET_QUEUED_MOST) {
+    if (bestEffort) {
+        NetQueuePush(stream, &stream->bestEffort, msg, cost, NET_BEST_EFFORT_KEPT);
+    } else if (stream->queues[NetCategory(msg)].count < NET_QUEUE_LIMIT) {
+        NetQueuePush(stream, &stream->queues[NetCategory(msg)], msg, cost, NET_QUEUE_LIMIT);
+    } else {
         SdlNetFreeMessage(msg);
         free(msg);
-        if (!bestEffort) {
-            SdlNetLog(0, "more unread messages than are kept: closing the link");
-            stream->dead = 1;
-        }
-        return;
+        SdlNetLog(0, "more unread messages than are kept: closing the link");
+        stream->dead = 1;
     }
-    if (bestEffort)
-        NetQueuePush(stream, &stream->bestEffort, msg, cost, NET_BEST_EFFORT_KEPT);
-    else
-        NetQueuePush(stream, &stream->queues[NetCategory(msg)], msg, cost, NET_QUEUE_LIMIT);
 }
 
 /* The frames complete in the buffer, delivered; what is left moves to its
@@ -513,7 +570,7 @@ static int NetSendMessage(NetStream *stream, const wcnet_NetworkMessage *msg,
             return -1;
     }
     if (!pb_get_encoded_size(&size, wcnet_NetworkMessage_fields, msg) ||
-        size == 0 || size > NET_MAX_MESSAGE)
+        size == 0 || size > NET_MESSAGE_MOST)
         return bestEffort ? 0 : -1;
     data = (unsigned char *)malloc(size + 3);
     if (data == NULL)
@@ -574,6 +631,13 @@ int SdlNetPoll(NetStream *stream, int category, wcnet_NetworkMessage *msg)
     *msg = *got;
     free(got);
     return 1;
+}
+
+/* Positions that come while nobody takes them. */
+void SdlNetDropBestEffort(NetStream *stream)
+{
+    if (stream != NULL)
+        NetQueueClear(stream, &stream->bestEffort);
 }
 
 int SdlNetPollBestEffort(NetStream *stream, wcnet_NetworkMessage *msg)

@@ -9,6 +9,7 @@
 static int bNetHoldExplosions;
 static int bNetLoadingShipTypes;
 static int bNetCinematic;
+static int bNetFlyByPlayed;
 static int bNetDecided;
 
 int SdlNetHoldingExplosions(void)
@@ -31,17 +32,32 @@ int SdlNetOutcomeDecided(void)
     return bNetDecided;
 }
 
+/* A pass over what the host has sent since our last frame. */
+void SdlNetStartReplays(void)
+{
+    bNetFlyByPlayed = 0;
+}
+
 void SdlNetResetReplays(void)
 {
     bNetHoldExplosions = 0;
     bNetLoadingShipTypes = 0;
     bNetCinematic = 0;
+    bNetFlyByPlayed = 0;
     bNetDecided = 0;
 }
 
 static int NetInUse(int slot)
 {
     return slot >= 0 && slot < SPACE_OBJECT_COUNT && aeObjectClass[slot] != OBJECT_CLASS_NULL;
+}
+
+/* A ship, which alone has guns: what it fires is owned by it, and a ship is
+ * owned by nothing, so the_creator's walk up the owners ends. */
+static int NetIsShip(int slot)
+{
+    return slot >= 0 && slot < NET_SHIP_SLOTS && NetInUse(slot) &&
+           aeObjectClass[slot] >= OBJECT_CLASS_SHIP;
 }
 
 int SdlNetIsField(int missionShip)
@@ -247,14 +263,17 @@ void SdlNetQueueFire(int shooter, int gun, int missile, int hasSeq, uint32_t seq
 }
 
 /* Whether fire_weapon can take a shot: the gun is one of the shooter's, by
- * the count that comes with its record or else by the shooter's own. */
+ * the count that comes with its record or else by the shooter's own. The
+ * count does not grow: the slots past it hold no gun, and the AI fires every
+ * slot the count takes in. */
 static int NetFireValid(int shooter, const wcnet_WeaponFire *fire, int hasRecord)
 {
-    uint32_t guns = hasRecord ? fire->guns : (uint32_t)(unsigned char)aShipWeaponsTable[shooter][0];
+    uint32_t count = (uint32_t)(unsigned char)aShipWeaponsTable[shooter][0];
+    uint32_t guns = hasRecord ? fire->guns : count;
 
     if (hasRecord && !SdlNetGunValid(fire->gun, fire->guns))
         return 0;
-    return guns <= NET_GUN_SLOTS && fire->gun_id < guns;
+    return guns <= count && guns <= NET_GUN_SLOTS && fire->gun_id < guns;
 }
 
 static void NetReplayFire(const wcnet_WeaponFire *fire, int fromClient)
@@ -277,8 +296,7 @@ static void NetReplayFire(const wcnet_WeaponFire *fire, int fromClient)
             SdlNetRecordSpawn((int)fire->ship_id, predicted);
         return;
     }
-    if (shooter == NET_INVALID_SLOT || shooter >= NET_SHIP_SLOTS || !NetInUse(shooter) ||
-        SdlNetFreeTemporarySlots() < 5)
+    if (shooter == NET_INVALID_SLOT || !NetIsShip(shooter) || SdlNetFreeTemporarySlots() < 5)
         return;
     if (!NetFireValid(shooter, fire, hasRecord)) {
         SdlNetLog(1, "dropped a shot of slot %d: gun %u of %u", shooter,
@@ -286,6 +304,7 @@ static void NetReplayFire(const wcnet_WeaponFire *fire, int fromClient)
         return;
     }
     gun = (int)fire->gun_id;
+    SdlNetLog(3, "replay fire of slot %d gun %d", shooter, gun);
     NetApplyLock(shooter, fire);
     if (hasRecord)
         SdlNetWriteGun(shooter, gun, fire->gun, (int)fire->guns);
@@ -408,27 +427,30 @@ static void NetReplayDespawn(const wcnet_Despawn *despawn)
     SdlNetTakePredictedMissile(slot);
 }
 
-/* The fly-by's camera: one of the game's views (new_view's 0 to 15) on a
- * ship that is there, for no longer than NET_FLYBY_FRAMES. */
+/* The fly-by's camera: the autopilot's view on a ship that is there, for no
+ * longer than NET_FLYBY_FRAMES. An autopilot plays one, so a pass over the
+ * host's events plays one at most: more would hold this game in them. */
 static void NetReplayAutopilot(const wcnet_AutoPilotEvent *autopilot)
 {
     uint32_t frames = autopilot->duration;
 
     if (!autopilot->finish_camera &&
-        (autopilot->cam_ship_type > NET_VIEW_MAX || autopilot->cam_mode >= SPACE_OBJECT_COUNT ||
-         !NetInUse((int)autopilot->cam_mode))) {
-        SdlNetLog(1, "dropped a fly-by: view %u of slot %u", (unsigned)autopilot->cam_ship_type,
-                  (unsigned)autopilot->cam_mode);
+        (bNetFlyByPlayed || autopilot->cam_ship_type != NET_FLYBY_VIEW ||
+         autopilot->cam_mode >= SPACE_OBJECT_COUNT || !NetInUse((int)autopilot->cam_mode))) {
+        SdlNetLog(1, "dropped a fly-by: view %u of slot %u%s", (unsigned)autopilot->cam_ship_type,
+                  (unsigned)autopilot->cam_mode, bNetFlyByPlayed ? ", after another" : "");
         return;
     }
     if (frames > NET_FLYBY_FRAMES)
         frames = NET_FLYBY_FRAMES;
     bNetCinematic = 1;
-    if (autopilot->finish_camera)
+    if (autopilot->finish_camera) {
         visit_the_cinema(0, 0, 0);
-    else
+    } else {
+        bNetFlyByPlayed = 1;
         visit_the_cinema((int)autopilot->cam_ship_type, (int)autopilot->cam_mode,
                          (short)frames);
+    }
     bNetCinematic = 0;
 }
 

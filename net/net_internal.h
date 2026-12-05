@@ -45,6 +45,7 @@ int SdlNetSend(NetStream *stream, const wcnet_NetworkMessage *msg);
 int SdlNetSendBestEffort(NetStream *stream, const wcnet_NetworkMessage *msg);
 int SdlNetPoll(NetStream *stream, int category, wcnet_NetworkMessage *msg);
 int SdlNetPollBestEffort(NetStream *stream, wcnet_NetworkMessage *msg);
+void SdlNetDropBestEffort(NetStream *stream);
 void SdlNetWait(NetStream *stream, int ms);
 int SdlNetStreamOpen(const NetStream *stream);
 int SdlNetStreamSeat(const NetStream *stream);
@@ -79,12 +80,12 @@ typedef struct NetGunStore {
 #define NET_DOS_GUN_SIZE 5
 /* A ship's guns: aShipWeaponsTable's count byte and ten of them. */
 #define NET_GUN_SLOTS 10
-/* The camera views new_view knows, and the longest fly-by taken from a host
- * (the game's own is 120 frames, six seconds). */
-#define NET_VIEW_MAX 15
+/* The autopilot's fly-by: the one camera view the game gives it (auto.c),
+ * and the longest taken from a host (the game's own is 120 frames). */
+#define NET_FLYBY_VIEW 12
+#define NET_FLYBY_FRAMES 240
 /* The fastest set speed taken off the wire: 32767 in the game's 256ths. */
 #define NET_SPEED_MOST (32767u << 8)
-#define NET_FLYBY_FRAMES 240
 
 void SdlNetReadLocation(int slot, wcnet_Location *loc);
 void SdlNetWriteLocation(const wcnet_Location *loc, int slot);
@@ -196,6 +197,7 @@ void *SdlNetLobbyRoom(void);
 
 /* replay.c */
 void SdlNetReplayEvent(const wcnet_Event *event, int fromClient);
+void SdlNetStartReplays(void);
 void SdlNetResetReplays(void);
 int SdlNetHoldingExplosions(void);
 int SdlNetLoadingShipTypes(void);
