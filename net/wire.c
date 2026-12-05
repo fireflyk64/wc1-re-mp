@@ -221,12 +221,15 @@ int SdlNetGunValid(const pb_bytes_array_t *record, uint32_t guns)
            objectClass == OBJECT_CLASS_MINE;
 }
 
+/* A gun of a ship's own: the record goes in, and the count may fall to the
+ * sender's but not grow past the ship's. */
 void SdlNetWriteGun(int slot, int gun, const pb_bytes_array_t *record, int guns)
 {
     ShipWeaponSlot weapon;
 
-    if (guns < 0 || !SdlNetGunValid(record, (uint32_t)guns) || gun < 0 || gun >= guns ||
-        slot < 0 || slot >= NET_SHIP_SLOTS)
+    if (slot < 0 || slot >= NET_SHIP_SLOTS || aeObjectClass[slot] < OBJECT_CLASS_SHIP ||
+        guns < 0 || guns > (unsigned char)aShipWeaponsTable[slot][0] ||
+        !SdlNetGunValid(record, (uint32_t)guns) || gun < 0 || gun >= guns)
         return;
     weapon.type = (enum ObjectType)(short)(record->bytes[0] | (record->bytes[1] << 8));
     weapon.hardpoint = (short)(record->bytes[2] | (record->bytes[3] << 8));

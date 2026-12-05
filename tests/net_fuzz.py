@@ -19,11 +19,13 @@ PROTO = Path(__file__).resolve().parent.parent / "net" / "wc1.proto"
 # A gun record as WC.EXE keeps it: type word, hardpoint word, disabled byte.
 LASER = r'"\030\000\001\000\000"'
 A_SHIP = r'"\000\000\001\000\000"'
+DUMB_FIRE = r'"\034\000\001\000\000"'
 FAR_HARDPOINT = r'"\030\000\350\003\000"'
 HEALTH = "shield: 60 shield: 60 shield_max: 60 shield_max: 60 armor: 40 armor: 40 armor: 40 armor: 40"
 
 # name: (a guest's message?, NetworkMessage texts). The out-of-range ones are
-# what a review of 2026-12-01 crashed the game with, and their neighbours.
+# what the reviews of 2026-12-01 and 2026-12-04 crashed or held the game with,
+# and their neighbours.
 SEEDS = {
     "guest-fire": (1, ["frame { event { fire { gun_id: 0 shooter: 1 client_seq: 1 } } }"]),
     "guest-fire-record": (1, [f"frame {{ event {{ fire {{ gun_id: 1 shooter: 1 gun: {LASER} guns: 4 }} }} }}"]),
@@ -40,6 +42,8 @@ SEEDS = {
         1, [f"frame {{ update {{ ship_id: 1 loc {{ set_speed: 250 }} health {{ {HEALTH} state_byte: 200 "
             "gun_damage: 200 core_hp: 4 } } }"]),
     "guest-end": (1, [r'frame { player_end { state: EndLand objective_flags: "\001\001" } }']),
+    "guest-zero-hits": (1, ["frame { " + "event { damage { ship_id: 2 shooter: 1 quantity: 0 } } " * 200 + "}"]),
+    "guest-many-hits": (1, ["frame { " + "event { damage { ship_id: 2 shooter: 1 quantity: 1 } } " * 300 + "}"] * 4),
     "host-spawn": (0, ["frame { event { spawn { mission_ship_id: 2 situation_id: 0 ship_id: 3 pilot: 255 } } }"]),
     "host-spawn-far-ship": (0, ["frame { event { spawn { mission_ship_id: 20000 situation_id: 0 ship_id: 3 } } }"]),
     "host-spawn-far-nav": (0, ["frame { event { spawn { mission_ship_id: 2 situation_id: 20000 ship_id: 3 } } }"]),
@@ -48,6 +52,14 @@ SEEDS = {
             "frame { event { despawn { ship_id: 3 shooter: 0 explode: 1 destroyed: true } } }"]),
     "host-fire": (0, [f"frame {{ event {{ fire {{ gun_id: 0 shooter: 0 ship_id: 20 gun: {LASER} guns: 2 }} }} }}"]),
     "host-fire-far-gun": (0, ["frame { event { fire { gun_id: 2000 shooter: 0 } } }"]),
+    # (more guns than a ship has, then the host gone: the game's AI fires every slot the count takes in)
+    "host-fire-many-guns": (
+        0, [f"frame {{ event {{ fire {{ gun_id: 9 shooter: {s} gun: {LASER} guns: 10 }} }} }}" for s in range(2, 10)]),
+    # (a missile that fires: its missile in the slot of its shooter, gone, makes the owners a cycle)
+    "host-fire-from-missile": (
+        0, [f"frame {{ event {{ fire {{ gun_id: 0 shooter: 2 ship_id: 7 gun: {DUMB_FIRE} guns: 1 }} }} }}",
+            "frame { event { despawn { ship_id: 2 } } }",
+            f"frame {{ event {{ fire {{ gun_id: 0 shooter: 7 ship_id: 2 gun: {DUMB_FIRE} guns: 1 }} }} }}"]),
     "host-damage": (
         0, [f"frame {{ event {{ damage {{ ship_id: 0 shooter: 30000 quantity: 5 result {{ {HEALTH} state_byte: 200 }} }} }} }}"]),
     "host-despawn-far": (0, ["frame { event { despawn { ship_id: 0 shooter: 30000 explode: 1 } } }",
@@ -57,6 +69,9 @@ SEEDS = {
     "host-flyby-far-ship": (0, ["frame { event { autopiloting { cam_ship_type: 12 cam_mode: 5000 duration: 3 } } }"]),
     "host-flyby-far-view": (0, ["frame { event { autopiloting { cam_ship_type: 5000 cam_mode: 0 duration: 3 } } }"]),
     "host-flyby-long": (0, ["frame { event { autopiloting { cam_ship_type: 12 cam_mode: 0 duration: 4000000 } } }"]),
+    "host-flyby-carrier-view": (0, ["frame { event { autopiloting { cam_ship_type: 13 cam_mode: 0 duration: 3 } } }"]),
+    "host-flyby-chain": (
+        0, ["frame { " + "event { autopiloting { cam_ship_type: 12 cam_mode: 0 duration: 240 } } " * 50 + "}"]),
     "host-update": (
         0, [f"frame {{ update {{ ship_id: 0 loc {{ set_speed: 250 }} health {{ {HEALTH} state_byte: 200 "
             "gun_damage: 200 } } humans: 0 humans: 1 humans: 70000 rocks: 0 mode: 2 wing_bumps: 1 }"]),

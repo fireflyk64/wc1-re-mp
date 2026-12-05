@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>Wing Commander in the browser: wc1-re</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="./touch.css">
 <style>
@@ -490,7 +491,7 @@
     </div>
     <div id="stage">
       <div id="screen">
-        <canvas id="canvas" width="640" height="400" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+        <canvas id="canvas" width="640" height="400" tabindex="0"></canvas>
         <!-- Shared two-handed flight controls (retrovega/web/touch.js). -->
         <div id="touch" hidden>
           <div class="touch-tools">

@@ -139,6 +139,16 @@ $("language").addEventListener("change", () => {
     const language = $("language").value;
     Module.callMain([...(language ? [`--language=${language}`] : []), ...(query.get("cmd") || "").split(" ").filter(Boolean)]);
 """),
+        # (a lobby server's numbers, escaped as its words are: ?server= takes any server)
+        ("""you are player ${game.selfId + 1} of it now""",
+         """you are player ${esc(game.selfId + 1)} of it now"""),
+        ("""player ${game.selfId + 1} of ${game.maxPlayers} in room ${esc(code)}""",
+         """player ${esc(game.selfId + 1)} of ${esc(game.maxPlayers)} in room ${esc(code)}"""),
+        # (the page's policy allows no inline handler: the canvas's is here)
+        ("""const canvas = $("canvas");
+""", """const canvas = $("canvas");
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+"""),
     ]),
     "web/index.html": ("web/page/index.html", [
         ("""<title>Wing Commander multiplayer in the browser</title>""",
@@ -157,6 +167,12 @@ $("language").addEventListener("change", () => {
         ("""          <label class="check"><input type="checkbox" id="hint" checked> Show the game's hint about chatting with <kbd>0</kbd> or <kbd>Shift</kbd></label>""",
          """          <label title="The game's text: wc1-re's translations">Language <select id="language"><option value="">English</option><option value="es">Español</option><option value="fr">Français</option><option value="ja">日本語</option></select></label>
           <label class="check"><input type="checkbox" id="hint" checked> Show the game's hint about chatting with <kbd>0</kbd> or <kbd>Shift</kbd></label>"""),
+        # (scripts from the page's own files only, and WebAssembly; workers from them or from a blob)
+        ("""<meta name="viewport" content="width=device-width, initial-scale=1">
+""", """<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
+"""),
+        (' oncontextmenu="event.preventDefault()"', ""),
     ]),
 }
 

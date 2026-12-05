@@ -18,9 +18,11 @@
 
 #include <unistd.h>
 
-/* Ticks flown before the messages and after each. */
+/* Ticks flown before the messages, after each, and alone after the session,
+ * as a wingman whose host has gone flies on. */
 #define TICKS_BEFORE 5
 #define TICKS_AFTER 4
+#define TICKS_ALONE 40
 #define MESSAGE_LIMIT 16
 
 void SdlNetTestBegin(int fromClient);
@@ -89,6 +91,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FlightStep(-1);
     }
     SdlNetTestEnd();
+    for (tick = 0; tick < TICKS_ALONE && FlightContinues(); tick++)
+        FlightStep(-1);
     EndFlight();
     exitExpected = 1;
     return 0;

@@ -25,6 +25,7 @@ import { zipStore, isZip } from "./savezip.js";
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
 const canvas = $("canvas");
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 const DEFAULT_SERVER = "https://pqrstuvw.xyz/lobbylink";
 const DATA_URL = "game.zip";   // (wc1-re's page: a zip of the game's folder, should the site have one)
@@ -1896,7 +1897,7 @@ async function resumeRoom() {
     // (flying: the game's transport takes the new connection now, in this same turn, before any of its events -- a
     // link comes up within a tenth of a second, its "connected" and the first hello with it: src/wclobby_web.js follow)
     if (running) { try { if (window.DOSBox && typeof window.DOSBox.lobbyFollowNow === "function") window.DOSBox.lobbyFollowNow(); } catch (e) { log(`lobby: the game's transport: ${e.message || e}`); } }
-    chatLine(`The lobby server's connection is made again: room ${esc(code)} is open${game.selfId !== old.selfId ? `, and you are player ${game.selfId + 1} of it now` : ""}.`, "sys");
+    chatLine(`The lobby server's connection is made again: room ${esc(code)} is open${game.selfId !== old.selfId ? `, and you are player ${esc(game.selfId + 1)} of it now` : ""}.`, "sys");
     log(`lobby: room ${code}: the connection made again as player ${game.selfId} of ${game.maxPlayers}`);
     renderRoster(); updateActions();
     // (a room Host offered in the lobby is offered again: the server may have ended the one that was said)
@@ -2068,7 +2069,7 @@ async function joinRoom({ create = true, game = null } = {}) {
     renderMission();
     for (const id of ["room", "seats", "server", "relay"]) $(id).disabled = true;
     if (solo) chatLine(`You are ${esc(myName())}, alone in room ${esc(code)}: Fly starts the game as it is, with its own wingman.`, "sys");
-    else chatLine(`You are ${esc(myName())}, player ${game.selfId + 1} of ${game.maxPlayers} in room ${esc(code)}${game.selfId === 0 ? " (host)" : ""}. "Copy link" to play with friends.`, "sys");
+    else chatLine(`You are ${esc(myName())}, player ${esc(game.selfId + 1)} of ${esc(game.maxPlayers)} in room ${esc(code)}${game.selfId === 0 ? " (host)" : ""}. "Copy link" to play with friends.`, "sys");
     log(solo ? `lobby: room ${code} for one (no lobby server)` : `lobby: joined room ${code} as player ${game.selfId} of ${game.maxPlayers}`);
     renderRoster(); updateActions();
     if (PHONE) scrollToFly();           // (and no focus in the chat's box: it would raise the phone's keyboard)
