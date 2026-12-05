@@ -41,6 +41,9 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
  * A wingman flies on alone when its host has sent nothing for five. */
 #define NET_HOLD_MOST_MS 120000.0
 #define NET_HOST_QUIET_MOST_MS 300000.0
+/* The host looks at least once a frame while it flies: a longer gap is its
+ * own stop (a scene, the machine asleep), not a guest's. */
+#define NET_HOLD_GAP_MS 1000.0
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
@@ -1623,7 +1626,7 @@ void SdlNetQuietLinks(void)
 /* The time a guest holds the host's flight, less the time it lets it run. */
 static int NetHeldTooLong(NetClient *c, int behind, double now)
 {
-    if (c->heldCheckedAt > 0) {
+    if (c->heldCheckedAt > 0 && now - c->heldCheckedAt < NET_HOLD_GAP_MS) {
         c->heldMs += c->holding ? now - c->heldCheckedAt : c->heldCheckedAt - now;
         if (c->heldMs < 0)
             c->heldMs = 0;
