@@ -37,9 +37,9 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
 /* How long a connection may take to send its Connect. */
 #define NET_INTRODUCTION_MS 30000.0
 /* A flight waits for a guest that is behind, but not for good: one that has
- * held the host two minutes more than it has let the game run is dropped.
+ * held the host five minutes more than it has let the game run is dropped.
  * A wingman flies on alone when its host has sent nothing for five. */
-#define NET_HOLD_MOST_MS 120000.0
+#define NET_HOLD_MOST_MS 300000.0
 #define NET_HOST_QUIET_MOST_MS 300000.0
 /* The host looks at least once a frame while it flies: a longer gap is its
  * own stop (a scene, the machine asleep), not a guest's. */
