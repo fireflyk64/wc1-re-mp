@@ -5,6 +5,10 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200112L
 #endif
+/* Which on Darwin hides SO_NOSIGPIPE (NetSetNoSigPipe) unless asked. */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #include "net/lobby.h"
 #include "net/net_internal.h"
 
@@ -167,6 +171,31 @@ static void NetSetNoDelay(NetSocket sock)
     int on = 1;
 
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof(on));
+}
+
+/* A write to a link the other side has closed raises SIGPIPE on POSIX,
+ * whose default ends the program: the game would quit where it should fly
+ * on alone. Linux is told so on each send (MSG_NOSIGNAL), macOS and the
+ * BSDs on the socket (SO_NOSIGPIPE); the send then fails with EPIPE, and
+ * the stream is dead. Windows has no such signal. */
+#ifdef MSG_NOSIGNAL
+#define NET_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define NET_SEND_FLAGS 0
+#endif
+#if !defined(_WIN32) && !defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+#error "no way to keep a closed link's SIGPIPE from ending the game"
+#endif
+
+static void NetSetNoSigPipe(NetSocket sock)
+{
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&on, sizeof(on));
+#else
+    (void)sock;
+#endif
 }
 
 void SdlNetFreeMessage(wcnet_NetworkMessage *msg)
@@ -526,7 +555,7 @@ static int NetSendAll(NetSocket sock, const unsigned char *data, size_t size)
     double deadline = SdlNetNowMs() + 5000.0;
 
     while (size > 0) {
-        int sent = send(sock, (const char *)data, (int)size, 0);
+        int sent = send(sock, (const char *)data, (int)size, NET_SEND_FLAGS);
 
         if (sent > 0) {
             data += sent;
@@ -800,6 +829,7 @@ NetStream *SdlNetAccept(NetListener *listener)
             return NULL;
         NetSetNonBlocking(sock);
         NetSetNoDelay(sock);
+        NetSetNoSigPipe(sock);
         stream = NetNewStream();
         if (stream == NULL) {
             NetCloseSocket(sock);
@@ -866,6 +896,7 @@ NetStream *SdlNetConnectTcp(const char *host, const char *port)
         return NULL;
     NetSetNonBlocking(sock);
     NetSetNoDelay(sock);
+    NetSetNoSigPipe(sock);
     stream = NetNewStream();
     if (stream == NULL) {
         NetCloseSocket(sock);
