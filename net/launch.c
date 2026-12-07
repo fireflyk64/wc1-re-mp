@@ -170,6 +170,11 @@ int SdlNetLauncherArgument(const char *argument, SdlLauncherOptions *options)
                     SDL_LAUNCHER_NET_PASSWORD_CAPACITY - 1);
             return -1;
         }
+    } else if (strcmp(argument, "--pause-forever") == 0) {
+        /* Players who trust each other: a host waits for a paused guest as
+         * long as its game runs, not five minutes. One launch's choice. */
+        if (!SdlSetNetVariable("WCNET_PAUSE", "forever"))
+            return -1;
     } else if (strncmp(argument, "--callsign=", 11) == 0) {
         if (!SdlCopyNetArgument(argument + 11, options->netCallsign,
                                 sizeof(options->netCallsign))) {

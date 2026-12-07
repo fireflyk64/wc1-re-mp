@@ -49,6 +49,17 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
 #define NET_PAUSED_FRESH_MS 9000.0
 #define NET_QUIET_MOST_MS 30000.0
 #define NET_OLD_QUIET_MOST_MS 300000.0
+/* A guest that keeps sending its Presence but has acknowledged no frame
+ * while it held the flight is stalled: it is left behind after
+ * NET_STALL_MOST_MS while its game says it flies, after NET_PAUSE_MOST_MS
+ * while it says it stands still (paused, a menu, a scene of its own) or has
+ * not flown its first frame. WCNET_PAUSE=forever, for players who trust
+ * each other, waits for a paused one as long as its Presence comes. The
+ * host looks at least once a frame while it flies: a longer gap between
+ * two looks is its own stop (a scene, the machine asleep), not a guest's. */
+#define NET_STALL_MOST_MS 30000.0
+#define NET_PAUSE_MOST_MS 300000.0
+#define NET_HOLD_GAP_MS 1000.0
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
@@ -70,6 +81,7 @@ typedef struct NetConfig {
     int mode;
     int keepNearKm;
     int autoKeys;
+    int pauseForever;
 } NetConfig;
 
 typedef struct NetClient {
@@ -98,6 +110,15 @@ typedef struct NetClient {
     int keepsAlive;
     int paused;
     double pausedAt;
+    /* How long it has held the flight without acknowledging a frame, while
+     * flying and while standing still; the ack those count from, and when
+     * they were last counted. flown: it has acknowledged a frame since its
+     * start state. */
+    uint64_t holdAck;
+    double stalledMs;
+    double stillMs;
+    double holdCheckedAt;
+    int flown;
     NetLink link;
 } NetClient;
 
@@ -305,6 +326,12 @@ static void NetReadConfig(void)
         c->mode = 0;
     c->keepNearKm = NetEnvInt("WCKEEPNEAR", 7200);
     c->autoKeys = NetEnvInt("WCNET_AUTOKEYS", 0);
+    {
+        const char *pause = getenv("WCNET_PAUSE");
+
+        c->pauseForever = pause != NULL && (SDL_strcasecmp(pause, "forever") == 0 ||
+                                            strcmp(pause, "1") == 0);
+    }
     nNetRocks = c->rocks;
     nNetWingBumps = c->wingBumps;
     nNetMode = c->mode == NET_MODE_HIGH ? NET_MODE_HIGH : NET_MODE_LOW;
@@ -1143,6 +1170,7 @@ static int NetDrainClient(int net, int mergeUpdates)
                 if (msg.frame.has_ack && msg.frame.ack > c->acked &&
                     msg.frame.ack <= nNetFrameNumber) {
                     c->acked = msg.frame.ack;
+                    c->flown = 1;
                     SdlNetLinkAcked(&c->link, c->acked, msg.frame.ack_delay, now);
                 }
                 if (msg.frame.has_fps)
@@ -1562,6 +1590,11 @@ static int NetSendStartState(int net)
     msg.game.has_protocol = true;
     msg.game.protocol = NET_PROTOCOL;
     c->acked = nNetFrameNumber;
+    c->holdAck = c->acked;
+    c->stalledMs = 0;
+    c->stillMs = 0;
+    c->holdCheckedAt = 0;
+    c->flown = 0;
     NetTakeStation(net);
     msg.game.has_starting_state = true;
     frame = &msg.game.starting_state;
@@ -1708,10 +1741,38 @@ void SdlNetQuietLinks(void)
     SdlNetLinkQuiet(&stNetServerLink, now, 5000.0);
 }
 
+/* Whether a guest that is behind has held the flight too long without
+ * acknowledging a frame (NET_STALL_MOST_MS, NET_PAUSE_MOST_MS); 0 for one
+ * that is not behind, whose count starts again. still: its game stands
+ * still, as its last Presence said. */
+static int NetStalledTooLong(NetClient *c, int behind, int still, double now, int *wasStill)
+{
+    double gap = c->holdCheckedAt > 0 ? now - c->holdCheckedAt : 0;
+
+    c->holdCheckedAt = now;
+    *wasStill = 0;
+    if (!behind || c->acked != c->holdAck) {
+        c->holdAck = c->acked;
+        c->stalledMs = 0;
+        c->stillMs = 0;
+        return 0;
+    }
+    if (gap >= NET_HOLD_GAP_MS)
+        gap = 0;
+    if (still || !c->flown)
+        c->stillMs += gap;
+    else
+        c->stalledMs += gap;
+    if (c->stalledMs > NET_STALL_MOST_MS)
+        return 1;
+    *wasStill = 1;
+    return !stNetConfig.pauseForever && c->stillMs > NET_PAUSE_MOST_MS;
+}
+
 /* Whether the flight waits for guests that are behind; note says which is
- * paused, if one is. A guest that has gone quiet is left behind. What has
- * come is taken first: a stop of the host's own (the machine asleep) finds
- * the guests' messages waiting. */
+ * paused, if one is. A guest that has gone quiet, or has stalled, is left
+ * behind. What has come is taken first: a stop of the host's own (the
+ * machine asleep) finds the guests' messages waiting. */
 static int NetClientsBehind(char *note, size_t noteSize)
 {
     double now = SdlNetNowMs();
@@ -1723,6 +1784,8 @@ static int NetClientsBehind(char *note, size_t noteSize)
         NetClient *c = &astNetClients[i];
         const char *name = c->callsign[0] != '\0' ? c->callsign : "A wingman";
         double most = c->keepsAlive ? NET_QUIET_MOST_MS : NET_OLD_QUIET_MOST_MS;
+        int still;
+        int wasStill;
 
         if (c->stream == NULL || !c->greeted || !c->inMission)
             continue;
@@ -1731,6 +1794,20 @@ static int NetClientsBehind(char *note, size_t noteSize)
             continue;
         }
         NetDrainChat(i);
+        still = c->paused && now - c->pausedAt < NET_PAUSED_FRESH_MS;
+        /* An older build sends no Presence, so cannot say it is paused:
+         * it has the paused pilot's time. */
+        if (NetStalledTooLong(c, NetBehind(c), still || !c->keepsAlive, now, &wasStill)) {
+            char line[80];
+
+            SDL_snprintf(line, sizeof(line), "%s has %s for %s", name,
+                         wasStill ? "stood still" : "not kept up",
+                         wasStill ? "five minutes" : "30 seconds");
+            SdlNetNotice(line);
+            NetDropClient(i, wasStill ? "has held the flight paused too long: flying on without it"
+                                      : "has stalled: flying on without it");
+            continue;
+        }
         if (!NetBehind(c))
             continue;
         if (now - SdlNetStreamHeardAt(c->stream) > most) {
@@ -1742,7 +1819,7 @@ static int NetClientsBehind(char *note, size_t noteSize)
             NetDropClient(i, "has sent nothing for too long: flying on without it");
             continue;
         }
-        if (!waiting && c->paused && now - c->pausedAt < NET_PAUSED_FRESH_MS)
+        if (!waiting && still)
             SDL_snprintf(note, noteSize, "%s paused", name);
         waiting = 1;
     }
