@@ -1,7 +1,21 @@
 /* The room's lobby, in the words dosbox3d's page uses between its pages
  * ("WCL\1" and a JSON object): a hello with the pilot's name and, from the
  * host, the mission; chat lines; and the host's start, on which a guest's
- * page starts its game. The room joined here is the one the session plays in. */
+ * page starts its game. The room joined here is the one the session plays in.
+ *
+ * A game's password is settled here, before anyone flies: a hello says
+ * whether the pilot's game has one ("pw"), never which. A guest whose game
+ * has one says it to the host alone, and only to a host whose hello says it
+ * has one too ({"t":"pw","p":...}, as the game's own link would at flight).
+ * A host with a password answers a guest that has another, or none,
+ * {"t":"password","ok":false}; that guest leaves the room and says why. A
+ * host with none turns nobody away, and a guest flies with it without its
+ * own (SdlNetLobbyHostPassword), so whatever it typed lets it in: a guest
+ * whose game has one waits for the host's hello before its link
+ * (SdlNetLobbyWaitForHost). With no password, nothing more is said than
+ * before: the hellos, without "pw". The room
+ * is left by whoever holds it (SdlNetLobbyTakeRefusal): the launcher, or
+ * the session, which closes its links in it first. */
 #include "net/lobby.h"
 #include "net/net_internal.h"
 
@@ -33,6 +47,13 @@ static int bNetLobbyStarted;
 static int bNetLobbyStartSent;
 static int bNetLobbyFlying;
 static char szNetLobbyRoom[80];
+/* The password this pilot's game flies with; whether one was set for the
+ * room (SdlNetLobbySetPassword) rather than read from WCPASSWORD at the
+ * join; and the host's hello's word: -1 unheard, 0 none, 1 one. */
+static char szNetLobbyPassword[NET_PASSWORD_MOST + 1];
+static int bNetLobbyPasswordSet;
+static int nNetLobbyHostPassword = -1;
+static int bNetLobbyRefused;
 static char szNetHallError[256];
 
 #ifdef SDL_NET_LOBBY
@@ -346,14 +367,13 @@ static void NetLobbyHello(int seat, int reply)
         settings[0] = ',';
         NetLobbySettings(settings + 1, sizeof(settings) - 1);
     }
-    /* "pw": this game asks for a password (WCPASSWORD); a page whose pilot
-     * has typed none shows its box and says so. Which one is never said. */
+    /* "pw": this game asks for a password; a page whose pilot has typed none
+     * shows its box and says so. Which one is never said. */
     SDL_snprintf(json, sizeof(json),
                  "{\"t\":\"hello\",\"name\":\"%s\",\"flying\":%s,\"reply\":%s,\"game\":\"wc1\","
                  "\"build\":\"dev\"%s%s}",
                  name, bNetLobbyFlying ? "true" : "false", reply ? "true" : "false",
-                 getenv("WCPASSWORD") != NULL && getenv("WCPASSWORD")[0] != '\0' ? ",\"pw\":true" : "",
-                 settings);
+                 szNetLobbyPassword[0] != '\0' ? ",\"pw\":true" : "", settings);
     if (seat < 0)
         NetLobbySendAll(json);
     else
@@ -404,9 +424,87 @@ int SdlNetLobbyJoin(const char *room, const char *name)
         anNetLobbyGen[i] = 0;
     bNetLobbyStarted = 0;
     bNetLobbyStartSent = 0;
+    nNetLobbyHostPassword = -1;
+    bNetLobbyRefused = 0;
+    if (!bNetLobbyPasswordSet)
+        SdlNetNormalPassword(getenv("WCPASSWORD"), szNetLobbyPassword, sizeof(szNetLobbyPassword));
+    SdlNetLogPassword(szNetLobbyPassword);
     NetLobbyLine("You are %s, player %d of %d in room %s", szNetLobbyName, nNetLobbySelf + 1,
                  nNetLobbySize, room);
     return 1;
+}
+
+void SdlNetLobbySetPassword(const char *password)
+{
+    SdlNetNormalPassword(password, szNetLobbyPassword, sizeof(szNetLobbyPassword));
+    bNetLobbyPasswordSet = 1;
+    if (pNetLobbyRoom != NULL)
+        NetLobbyHello(-1, 0);
+}
+
+int SdlNetLobbyHostPassword(void)
+{
+    return pNetLobbyRoom == NULL || SdlNetLobbyIsHost() ? -1 : nNetLobbyHostPassword;
+}
+
+/* A guest's password, to a host whose game has one. */
+static void NetLobbySendPassword(void)
+{
+    char json[NET_PASSWORD_MOST * 6 + 32];
+    char escaped[NET_PASSWORD_MOST * 6 + 1];
+
+    if (szNetLobbyPassword[0] == '\0' || SdlNetLobbyIsHost())
+        return;
+    NetJsonEscape(escaped, sizeof(escaped), szNetLobbyPassword);
+    SDL_snprintf(json, sizeof(json), "{\"t\":\"pw\",\"p\":\"%s\"}", escaped);
+    NetLobbySend(0, json);
+}
+
+/* The host's answer to a guest whose game has another password than its
+ * own, or none: the guest leaves (NetLobbyRefused). */
+static void NetLobbyRefuse(int seat, const char *name)
+{
+    NetLobbySend(seat, "{\"t\":\"password\",\"ok\":false}");
+    SdlNetLog(1, "room: %s's game has another password than ours, or none: told so", name);
+    NetLobbyLine("%s has another password, or none: turned away", name);
+}
+
+static void NetLobbyRefused(const char *host)
+{
+    SdlNetLog(0, "room %s: %s's game has another password than ours%s: leaving the room",
+              szNetLobbyRoom, host, szNetLobbyPassword[0] == '\0' ? " (we have none)" : "");
+    SDL_snprintf(szNetLobbyError, sizeof(szNetLobbyError),
+                 szNetLobbyPassword[0] == '\0'
+                     ? "%s's game has a password: type it and join again"
+                     : "%s's game has another password: type the same one and join again",
+                 host);
+    NetLobbyLine("%s", szNetLobbyError);
+    SdlNetNotice(szNetLobbyError);
+    bNetLobbyRefused = 1;
+}
+
+int SdlNetLobbyTakeRefusal(void)
+{
+    int refused = bNetLobbyRefused;
+
+    bNetLobbyRefused = 0;
+    return refused;
+}
+
+int SdlNetLobbyWaitForHost(int timeoutMs)
+{
+    double start = SdlNetNowMs();
+
+    if (pNetLobbyRoom == NULL || SdlNetLobbyIsHost() || szNetLobbyPassword[0] == '\0')
+        return 1;
+    while (nNetLobbyHostPassword < 0 && SdlNetNowMs() - start < timeoutMs) {
+        SdlNetLobbyPoll();
+        if (bNetLobbyRefused)
+            return 0;
+        if (nNetLobbyHostPassword < 0)
+            SDL_Delay(20);
+    }
+    return !bNetLobbyRefused;
 }
 
 int SdlNetLobbyJoined(void)
@@ -451,12 +549,20 @@ static void NetLobbyMessage(int from, const char *json)
     }
     if (strcmp(type, "hello") == 0 && seat != NULL) {
         int fresh = strcmp(seat->name, name) != 0;
+        int asks = NetJsonTrue(json, "pw");
 
         SDL_strlcpy(seat->name, name, sizeof(seat->name));
         seat->present = 1;
         seat->flying = NetJsonTrue(json, "flying");
         if (fresh)
             NetLobbyLine("%s is in the room%s", name, seat->flying ? " (flying)" : "");
+        if (from == 0 && !SdlNetLobbyIsHost()) {
+            nNetLobbyHostPassword = asks;
+            if (asks)
+                NetLobbySendPassword();
+        } else if (SdlNetLobbyIsHost() && szNetLobbyPassword[0] != '\0' && !asks) {
+            NetLobbyRefuse(from, name);
+        }
         if (from == 0 && NetJsonString(json, "mission", mission, sizeof(mission))) {
             int series = 0;
             int number = 0;
@@ -469,6 +575,18 @@ static void NetLobbyMessage(int from, const char *json)
             NetLobbyHello(from, 1);
     } else if (strcmp(type, "chat") == 0 && NetJsonString(json, "text", text, sizeof(text))) {
         NetLobbyLine("%s: %s", name, text);
+    } else if (strcmp(type, "pw") == 0 && SdlNetLobbyIsHost() && szNetLobbyPassword[0] != '\0') {
+        char raw[NET_PASSWORD_MOST * 2 + 1];
+        char given[NET_PASSWORD_MOST + 1];
+
+        if (!NetJsonString(json, "p", raw, sizeof(raw)))
+            raw[0] = '\0';
+        SdlNetNormalPassword(raw, given, sizeof(given));
+        if (strcmp(given, szNetLobbyPassword) != 0)
+            NetLobbyRefuse(from, name);
+    } else if (strcmp(type, "password") == 0 && from == 0 && !SdlNetLobbyIsHost() &&
+               strstr(json, "\"ok\":false") != NULL) {
+        NetLobbyRefused(name);
     } else if (strcmp(type, "start") == 0 && from == 0 && !bNetLobbyStarted) {
         int series = 0;
         int number = 0;
@@ -517,7 +635,7 @@ void SdlNetLobbyPoll(void)
         abNetLobbyUp[seat] = state == WCLOBBY_PEER_UP;
         anNetLobbyGen[seat] = gen;
     }
-    while (wclobby_recv_page(pNetLobbyRoom, 0, &from, &buf) == 1) {
+    while (!bNetLobbyRefused && wclobby_recv_page(pNetLobbyRoom, 0, &from, &buf) == 1) {
         char *json = (char *)malloc(buf.len - 4 + 1);
 
         if (json != NULL && buf.len >= 4) {
@@ -581,6 +699,27 @@ void SdlNetLobbySetFlying(int flying)
 }
 
 #else
+
+void SdlNetLobbySetPassword(const char *password)
+{
+    (void)password;
+}
+
+int SdlNetLobbyHostPassword(void)
+{
+    return -1;
+}
+
+int SdlNetLobbyTakeRefusal(void)
+{
+    return 0;
+}
+
+int SdlNetLobbyWaitForHost(int timeoutMs)
+{
+    (void)timeoutMs;
+    return 1;
+}
 
 int SdlNetLobbyAvailable(void)
 {

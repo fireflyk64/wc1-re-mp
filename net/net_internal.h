@@ -52,6 +52,13 @@ int SdlNetStreamSeat(const NetStream *stream);
 /* When a message of the game's last came on the stream (SdlNetNowMs; when
  * it was opened, before one has). */
 double SdlNetStreamHeardAt(const NetStream *stream);
+/* A game's password as the pages take theirs: without the spaces around it,
+ * NET_PASSWORD_MOST bytes at most (cut on a character), "" for none. */
+#define NET_PASSWORD_MOST 64
+void SdlNetNormalPassword(const char *text, char *out, size_t size);
+/* Says on the console whether this pilot's game has a password, and how
+ * many characters, never which. */
+void SdlNetLogPassword(const char *password);
 void SdlNetCloseStream(NetStream *stream);
 void SdlNetFreeMessage(wcnet_NetworkMessage *msg);
 

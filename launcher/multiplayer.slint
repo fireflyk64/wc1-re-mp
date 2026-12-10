@@ -207,6 +207,7 @@ export component MultiplayerTab inherits VerticalBox {
 
                 // Only the games given the same one fly together; empty,
                 // the default, asks for none. Not kept between launches.
+                // Fixed while in a room, which was told whether there is one.
                 Text {
                     text: @tr("LauncherWindow" => "Password");
                     vertical-alignment: center;
@@ -214,7 +215,8 @@ export component MultiplayerTab inherits VerticalBox {
 
                 LineEdit {
                     horizontal-stretch: 1;
-                    enabled: Multiplayer.net-mode != 0;
+                    enabled: Multiplayer.net-mode != 0 && !Multiplayer.room-joined
+                        && !Multiplayer.room-joining;
                     placeholder-text: @tr("LauncherWindow" => "None");
                     text <=> Multiplayer.net-password;
                 }

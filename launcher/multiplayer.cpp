@@ -135,13 +135,18 @@ private:
     {
         char code[SDL_LAUNCHER_NET_WHERE_CAPACITY];
         char name[SDL_LAUNCHER_NET_CALLSIGN_CAPACITY];
+        char password[SDL_LAUNCHER_NET_PASSWORD_CAPACITY];
 
         if (joiner.joinable() || mp().get_room_joined() || !SdlNetLobbyAvailable())
             return;
         copy_text_option(std::string_view(mp().get_net_where()), code, sizeof(code));
         copy_text_option(std::string_view(mp().get_net_callsign()), name, sizeof(name));
+        copy_text_option(std::string_view(mp().get_net_password()), password, sizeof(password));
         if (code[0] == '\0')
             return;
+        // The room hears whether the game has one, and a host whose game has
+        // another turns this pilot away before anyone flies.
+        SdlNetLobbySetPassword(password);
         // The field keeps the code joined, which WCROOM hands the game.
         mp().set_net_where(slint::SharedString(code));
         mp().set_room_error("");
@@ -202,6 +207,13 @@ private:
         int mission = 0;
 
         SdlNetLobbyPoll();
+        // Turned away for the password: the room is left, and the tab says why.
+        if (SdlNetLobbyTakeRefusal()) {
+            const std::string why = SdlNetLobbyError();
+            leave();
+            mp().set_room_error(room_text(why));
+            return;
+        }
         const int count = SdlNetLobbySeats(seats, SDL_NET_LOBBY_SEATS);
         std::vector<RoomSeat> roster;
         for (int seat = 0; seat < count; ++seat) {

@@ -188,3 +188,26 @@ int SdlNetHallTakeRoom(char *code, size_t size, int *freeSeats)
     (void)freeSeats;
     return -1;
 }
+
+/* The page settles the password in the room (its hello's "pw") and gives
+ * the game WCPASSWORD; the game's links check it as the native game's do. */
+void SdlNetLobbySetPassword(const char *password)
+{
+    (void)password;
+}
+
+int SdlNetLobbyHostPassword(void)
+{
+    return -1;
+}
+
+int SdlNetLobbyTakeRefusal(void)
+{
+    return 0;
+}
+
+int SdlNetLobbyWaitForHost(int timeoutMs)
+{
+    (void)timeoutMs;
+    return 1;
+}

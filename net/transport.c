@@ -74,7 +74,6 @@ static int NetSocketError(void)
 #define NET_BLOCK_COST 16
 /* Message types nest four deep; a peer's bytes may claim more. */
 #define NET_NESTING_MOST 8
-#define NET_PASSWORD_MOST 64
 #define NET_QUEUE_LIMIT 1024
 #define NET_BEST_EFFORT_KEPT 64
 
@@ -333,9 +332,13 @@ static int NetIsPageMessage(const unsigned char *data, size_t size)
 static int NetSendMessage(NetStream *stream, const wcnet_NetworkMessage *msg, int bestEffort);
 
 /* The password's part of a message that has come: 1 when the message is the
- * game's to take. The other side's password is its first message, when this
- * side has one; a link that brings another, or none, is told and closed, and
- * so is one that brings a password this side has not. */
+ * game's to take. The host's password decides. A host with one takes a
+ * guest's link only once the guest's has come, the same, as its first
+ * message; one that brings another, or none, is told and closed. A host with
+ * none takes every guest, whatever it brings. A guest takes its host's
+ * messages whether or not the host sent one (authSeen from the start:
+ * SdlNetConnectTcp, SdlNetOpenRoomHost): a host with another password, or
+ * one that asks for one the guest has not, refuses the guest. */
 static int NetTakeAuth(NetStream *stream, const wcnet_NetworkMessage *msg, int bestEffort)
 {
     int ok;
@@ -349,8 +352,9 @@ static int NetTakeAuth(NetStream *stream, const wcnet_NetworkMessage *msg, int b
         stream->dead = 1;
         return 0;
     }
-    ok = msg->has_auth ? stream->password[0] != '\0' && msg->auth.password != NULL &&
-                             strcmp(msg->auth.password, stream->password) == 0
+    ok = msg->has_auth ? stream->password[0] == '\0' ||
+                             (msg->auth.password != NULL &&
+                              strcmp(msg->auth.password, stream->password) == 0)
                        : stream->authSeen;
     if (!ok) {
         wcnet_NetworkMessage refusal;
@@ -718,18 +722,55 @@ double SdlNetStreamHeardAt(const NetStream *stream)
     return stream != NULL ? stream->heardAt : 0.0;
 }
 
+void SdlNetNormalPassword(const char *text, char *out, size_t size)
+{
+    size_t length;
+
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    if (text == NULL)
+        return;
+    while (*text == ' ' || (*text >= '\t' && *text <= '\r'))
+        text++;
+    length = strlen(text);
+    while (length > 0 && (text[length - 1] == ' ' ||
+                          (text[length - 1] >= '\t' && text[length - 1] <= '\r')))
+        length--;
+    if (length > NET_PASSWORD_MOST)
+        length = NET_PASSWORD_MOST;
+    if (length > size - 1)
+        length = size - 1;
+    /* Not in the middle of a character. */
+    if (length < strlen(text))
+        while (length > 0 && ((unsigned char)text[length] & 0xC0) == 0x80)
+            length--;
+    memcpy(out, text, length);
+    out[length] = '\0';
+}
+
+void SdlNetLogPassword(const char *password)
+{
+    size_t characters = 0;
+
+    for (; password != NULL && *password != '\0'; password++)
+        if (((unsigned char)*password & 0xC0) != 0x80)
+            characters++;
+    if (characters > 0)
+        SdlNetLog(1, "You have set password of length %lu", (unsigned long)characters);
+    else
+        SdlNetLog(1, "You have no password set");
+}
+
 static NetStream *NetNewStream(void)
 {
     NetStream *stream = (NetStream *)calloc(1, sizeof(NetStream));
 
     if (stream != NULL) {
-        const char *password = getenv("WCPASSWORD");
-
         stream->sock = NET_BAD_SOCKET;
         stream->seat = -1;
         stream->heardAt = SdlNetNowMs();
-        if (password != NULL)
-            SDL_strlcpy(stream->password, password, sizeof(stream->password));
+        SdlNetNormalPassword(getenv("WCPASSWORD"), stream->password, sizeof(stream->password));
         stream->authSeen = stream->password[0] == '\0';
     }
     return stream;
@@ -903,6 +944,7 @@ NetStream *SdlNetConnectTcp(const char *host, const char *port)
         return NULL;
     }
     stream->sock = sock;
+    stream->authSeen = 1;
     return stream;
 }
 
@@ -947,11 +989,24 @@ NetStream *SdlNetOpenRoomHost(NetListener *room, int timeoutMs)
         SdlNetLog(1, "nobody holds the host's seat");
         return NULL;
     }
+    /* The password is settled in the room first (net/lobby.c): a guest the
+     * host turns away opens no link, and one whose host has none flies
+     * without its own. */
+    if (!SdlNetLobbyWaitForHost(timeoutMs))
+        return NULL;
     if (wclobby_open(room->room, 0, timeoutMs, &gen) != 1)
         return NULL;
     stream = NetNewStream();
     if (stream == NULL)
         return NULL;
+    /* The guest's end: the host decides (NetTakeAuth). A host whose game
+     * has no password, as its hello said, is not sent ours: one of an older
+     * build would refuse a password it has not (net/lobby.c). */
+    stream->authSeen = 1;
+    if (stream->password[0] != '\0' && SdlNetLobbyHostPassword() == 0) {
+        SdlNetLog(1, "the host's game has no password: flying without ours");
+        stream->password[0] = '\0';
+    }
     stream->lobby = 1;
     stream->room = room->room;
     stream->player = 0;

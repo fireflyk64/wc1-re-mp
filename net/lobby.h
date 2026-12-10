@@ -29,6 +29,23 @@ const char *SdlNetLobbyError(void);
 int SdlNetLobbyJoined(void);
 int SdlNetLobbyIsHost(void);
 void SdlNetLobbyLeave(void);
+/* The password this pilot's game flies with, for the room joined next and
+ * the one joined now (its hello says it has one); "" for none. Unset, a
+ * join takes WCPASSWORD. */
+void SdlNetLobbySetPassword(const char *password);
+/* A guest: whether the host's game has a password, as its hello said: 1,
+ * 0, or -1 before it has said (or for the host). A guest flies with a host
+ * that has none without its own. */
+int SdlNetLobbyHostPassword(void);
+/* 1, once, when the host has turned this guest away for its password: the
+ * reason is SdlNetLobbyError's. Whoever holds the room leaves it then
+ * (SdlNetLobbyLeave), its own links in it closed first. */
+int SdlNetLobbyTakeRefusal(void);
+/* A guest whose game has a password, before it links with the host: waits
+ * (polling the room, at most timeoutMs) for the host's hello, which says
+ * whether the host has one (SdlNetLobbyHostPassword). 0 when the host has
+ * turned us away. Without a password it returns at once. */
+int SdlNetLobbyWaitForHost(int timeoutMs);
 /* Reads the room's lobby messages and says hello to newcomers. */
 void SdlNetLobbyPoll(void);
 /* The room's seats, as many as the room has (at most max). */

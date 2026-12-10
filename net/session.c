@@ -817,6 +817,10 @@ static int NetSendConnect(void)
     return 1;
 }
 
+/* The console has heard once whether a TCP game has a password (a guest
+ * tries again every few seconds). */
+static int bNetPasswordSaid;
+
 static void NetStartSession(void)
 {
     int isHost = 0;
@@ -841,10 +845,20 @@ static void NetStartSession(void)
         if (pNetListener == NULL)
             goto failed;
     } else if (stNetConfig.host[0] != '\0') {
+        char password[NET_PASSWORD_MOST + 1];
+
+        SdlNetNormalPassword(getenv("WCPASSWORD"), password, sizeof(password));
+        if (!bNetPasswordSaid++)
+            SdlNetLogPassword(password);
         pNetServer = SdlNetConnectTcp(stNetConfig.host, stNetConfig.port);
         if (pNetServer == NULL)
             goto failed;
     } else {
+        char password[NET_PASSWORD_MOST + 1];
+
+        SdlNetNormalPassword(getenv("WCPASSWORD"), password, sizeof(password));
+        if (!bNetPasswordSaid++)
+            SdlNetLogPassword(password);
         pNetListener = SdlNetListenTcp(stNetConfig.port);
         if (pNetListener == NULL)
             goto failed;
@@ -3104,6 +3118,16 @@ void SdlNetTick(void)
         while (SdlNetLobbyTakeLine(line, sizeof(line)))
             if (bNetInFlight)
                 SdlNetShowChat(NULL, line, -1);
+        /* Turned away for its password: its links in the room closed, the
+         * room is left and this run flies alone. */
+        if (SdlNetLobbyTakeRefusal()) {
+            if (nNetRole == NET_ROLE_CLIENT && bNetInFlight)
+                bNetAloneThisFlight = 1;
+            NetEndSession();
+            SdlNetLobbyLeave();
+            stNetConfig.enabled = 0;
+            return;
+        }
     }
     if (now < next)
         return;
