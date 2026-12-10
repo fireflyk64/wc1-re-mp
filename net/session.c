@@ -1655,6 +1655,17 @@ static int NetSendStartState(int net)
     return 1;
 }
 
+/* An ack's delay as the wire has it: whole milliseconds, never below zero
+ * nor past what a uint32 holds (a double outside it does not convert). */
+static uint32_t NetAckDelay(double ms)
+{
+    if (!(ms > 0))
+        return 0;
+    if (ms >= 4294967295.0)
+        return 4294967295u;
+    return (uint32_t)ms;
+}
+
 static int NetWindow(void)
 {
     return nNetMode == NET_MODE_HIGH ? nNetHighWindow : NET_WINDOW;
@@ -1873,12 +1884,10 @@ static void NetFlushOutgoingFrame(void)
         NetBindFrame(&msg, c->skipPendingEvents);
         c->skipPendingEvents = 0;
         if (c->lastFrame > 0) {
-            double delay = SdlNetNowMs() - c->lastFrameAt;
-
             msg.frame.has_ack = true;
             msg.frame.ack = c->lastFrame;
             msg.frame.has_ack_delay = true;
-            msg.frame.ack_delay = (uint32_t)(delay > 0 ? delay : 0);
+            msg.frame.ack_delay = NetAckDelay(SdlNetNowMs() - c->lastFrameAt);
         }
         ended = msg.frame.has_mission_end;
         SdlNetLinkSent(&c->link, msg.frame_number, SdlNetNowMs());
@@ -2171,6 +2180,10 @@ static void NetApplyStartState(wcnet_NetworkMessage *msg)
     nNetEpoch = msg->epoch;
     nNetFrameNumber = msg->frame_number;
     nNetLastServerFrame = msg->frame_number;
+    /* A wingman who joins a mission in progress acks the start state's frame
+     * first: its delay counts from now, not from a frame of an earlier
+     * mission or from none (0, the clock's zero: some 6e9 ms after boot). */
+    fNetLastServerFrameAt = SdlNetNowMs();
     fNetLastServerFrameMs = -1.0;
     nNetFrameTimeCount = 0;
     SdlNetLinkReset(&stNetServerLink);
@@ -2486,10 +2499,8 @@ static void NetClientFrameTop(void)
     msg.frame.has_ack = true;
     msg.frame.ack = nNetLastServerFrame;
     if (nNetLastServerFrame > 0) {
-        double delay = now - fNetLastServerFrameAt;
-
         msg.frame.has_ack_delay = true;
-        msg.frame.ack_delay = (uint32_t)(delay > 0 ? delay : 0);
+        msg.frame.ack_delay = NetAckDelay(now - fNetLastServerFrameAt);
     }
     msg.frame.has_fps = true;
     msg.frame.fps = (uint32_t)NetFramesLastSecond(now);
