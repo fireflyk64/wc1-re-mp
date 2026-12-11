@@ -35,6 +35,9 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
 /* A chat line's text as it is shown, logged and relayed: longer than the
  * pages' own chat lines (200 characters). */
 #define NET_CHAT_MOST 256
+/* How long a guest's connect waits for each of the host's addresses: a LAN
+ * answers in milliseconds, and a host behind a firewall that drops it never. */
+#define NET_CONNECT_MS 3000
 /* How long a connection may take to send its Connect. */
 #define NET_INTRODUCTION_MS 30000.0
 /* Each side sends a Presence every NET_PRESENCE_EVERY_MS whatever its game
@@ -94,6 +97,7 @@ typedef struct NetClient {
     int needsStartState;
     int requestedBriefing;
     int leftThisMission;
+    int cameInMission;
     uint64_t acked;
     uint64_t lastFrame;
     double lastFrameAt;
@@ -734,6 +738,51 @@ static void NetIdle(NetStream *stream, int ms)
     SdlNetWait(stream, ms);
 }
 
+/* A TCP game's waits on the game's screen, with Escape the way out: they
+ * were a black or still screen that nothing ended (issue #66). */
+static int bNetPanelShown;
+static int bNetWaitStopped;
+
+static void NetHideWait(void)
+{
+    if (bNetPanelShown)
+        ReleaseModalTextPanel();
+    bNetPanelShown = 0;
+}
+
+static void NetShowWait(const char *text)
+{
+    char line[48]; /* ShowModalTextPanel holds 51 characters */
+
+    SDL_strlcpy(line, text, sizeof(line));
+    NetHideWait();
+    bNetPanelShown = ShowModalTextPanel(0, "%s", line) != 0;
+    bEscapePressedFlag = 0;
+    bNetWaitStopped = 0;
+}
+
+/* Whether Escape has ended the wait shown. */
+static int NetWaitStopped(void)
+{
+    if (bEscapePressedFlag) {
+        bEscapePressedFlag = 0;
+        FlushInputEvents();
+        bNetWaitStopped = 1;
+    }
+    return bNetWaitStopped;
+}
+
+/* SdlNetConnectTcp's idle: the window answers, and Escape gives up. */
+static int NetConnectIdle(void)
+{
+    int waiting = bNetWaiting;
+
+    bNetWaiting = 1;
+    SdlPumpEventsWhileWaiting();
+    bNetWaiting = waiting;
+    return NetWaitStopped();
+}
+
 /* What each ship slot holds, now and then, to compare machines' logs. */
 static void NetLogShips(uint64_t frame)
 {
@@ -846,11 +895,21 @@ static void NetStartSession(void)
             goto failed;
     } else if (stNetConfig.host[0] != '\0') {
         char password[NET_PASSWORD_MOST + 1];
+        int shown = !bNetPanelShown;
 
         SdlNetNormalPassword(getenv("WCPASSWORD"), password, sizeof(password));
         if (!bNetPasswordSaid++)
             SdlNetLogPassword(password);
-        pNetServer = SdlNetConnectTcp(stNetConfig.host, stNetConfig.port);
+        if (shown) {
+            char line[64];
+
+            SDL_snprintf(line, sizeof(line), "Joining %s (Esc: alone)", stNetConfig.host);
+            NetShowWait(line);
+        }
+        pNetServer = SdlNetConnectTcp(stNetConfig.host, stNetConfig.port, NET_CONNECT_MS,
+                                      NetConnectIdle);
+        if (shown)
+            NetHideWait();
         if (pNetServer == NULL)
             goto failed;
     } else {
@@ -944,6 +1003,22 @@ static int NetAnyClient(void)
     return 0;
 }
 
+/* A guest on its way into this mission: it has asked for the briefing. One
+ * connected from its barracks may stay there a while. */
+static int NetAnyWingmanComing(void)
+{
+    int i;
+
+    for (i = 0; i < NET_SHIP_SLOTS; i++) {
+        const NetClient *c = &astNetClients[i];
+
+        if (c->stream != NULL && c->greeted &&
+            (c->requestedBriefing || c->needsStartState || c->inMission))
+            return 1;
+    }
+    return 0;
+}
+
 static void NetListHumans(wcnet_Frame *frame, uint32_t *humans, const NetClient *also)
 {
     int i;
@@ -989,6 +1064,7 @@ static int NetSendBriefing(int net)
     }
     c->requestedBriefing = 0;
     c->needsStartState = 1;
+    c->cameInMission = 0;
     SdlNetLog(1, "briefing player %d for series %d mission %d", net,
               nNetLastSeries, nNetLastMission);
     return 1;
@@ -1169,13 +1245,23 @@ static int NetDrainClient(int net, int mergeUpdates)
             NetShownText(msg.connect.callsign, c->callsign, sizeof(c->callsign));
             c->protocol = msg.connect.has_protocol ? (int)msg.connect.protocol : 1;
             c->leftThisMission = 0;
-            if (bNetWithinBriefedMission)
-                c->needsStartState = 1;
+            /* Not brought into the mission yet: a wingman in its barracks
+             * (a TCP campaign's) comes at its briefing request, and one that
+             * was sent the start state there threw it away and froze, the
+             * host with it (issue #66). One flying already, at its first
+             * frame. */
+            c->cameInMission = bNetWithinBriefedMission;
             SdlNetLog(1, "%s connected as player %d (protocol %d)", c->callsign, net,
                       c->protocol);
         } else if (msg.has_start_briefing_req) {
             NetHandleBriefingRequest(net);
         } else if (msg.has_frame) {
+            if (c->cameInMission && !c->inMission && !c->needsStartState &&
+                bNetWithinBriefedMission) {
+                c->cameInMission = 0;
+                c->needsStartState = 1;
+                SdlNetLog(1, "player %d flies already: it joins the mission in progress", net);
+            }
             if (msg.epoch == nNetEpoch) {
                 double now = SdlNetNowMs();
 
@@ -2008,6 +2094,7 @@ static void NetServerReset(void)
     bNetHadClientInMission = 0;
     for (i = 0; i < NET_SHIP_SLOTS; i++) {
         astNetClients[i].leftThisMission = 0;
+        astNetClients[i].cameInMission = 0;
         astNetClients[i].hasObjectiveFlags = 0;
         astNetClients[i].seatSpawnFailed = 0;
     }
@@ -2735,26 +2822,36 @@ int SdlNetFlyDirectMission(int campaign)
 
 int SdlNetBarracks(void)
 {
-    int tries;
-
     NetReadConfig();
     NetEnsureSession();
-    /* A wingman over TCP tries for 20 s, as dosbox3d's does. */
-    if (stNetConfig.enabled && !stNetConfig.lobby && stNetConfig.host[0] != '\0') {
-        for (tries = 0; tries < 10; tries++) {
+    /* A wingman over TCP tries for 20 s, as dosbox3d's does, or until
+     * Escape; then says what it found and plays alone. */
+    if (stNetConfig.enabled && !stNetConfig.lobby && stNetConfig.host[0] != '\0' &&
+        (nNetRole != NET_ROLE_CLIENT || bNetDead)) {
+        double end = SdlNetNowMs() + 20000.0;
+        char line[64];
+
+        SDL_snprintf(line, sizeof(line), "Joining %s (Esc: alone)", stNetConfig.host);
+        NetShowWait(line);
+        for (;;) {
             double until;
 
-            if (nNetRole == NET_ROLE_CLIENT && !bNetDead)
-                break;
             if (nNetRole == NET_ROLE_CLIENT)
                 NetEndSession();
             fNetNextTry = 0;
             NetStartSession();
-            if (nNetRole == NET_ROLE_CLIENT && !bNetDead)
+            if ((nNetRole == NET_ROLE_CLIENT && !bNetDead) || NetWaitStopped() ||
+                SdlNetNowMs() >= end)
                 break;
             until = SdlNetNowMs() + 2000.0;
-            while (SdlNetNowMs() < until)
+            while (SdlNetNowMs() < until && !NetWaitStopped())
                 NetIdle(NULL, 20);
+        }
+        NetHideWait();
+        if (nNetRole != NET_ROLE_CLIENT && !bNetWaitStopped) {
+            SDL_snprintf(line, sizeof(line), "%.20s: %s; flying alone", stNetConfig.host,
+                         SdlNetConnectProblem());
+            ShowModalMessage("%s", line);
         }
     }
     if (nNetRole == NET_ROLE_SERVER)
@@ -2775,12 +2872,27 @@ static void NetServerMissionStarting(void)
     nNetLastMission = stCampaignState.currentMission;
     nNetLastSeries = stCampaignState.currentSeries;
     SdlNetReadTree(abNetBriefingTree);
-    /* A host over TCP waits for its wingman, as dosbox3d's does. */
-    if (!stNetConfig.lobby && !NetAnyClient())
+    /* A host over TCP waits for its wingman to launch too, as dosbox3d's
+     * does, or flies on at Escape: a wingman may still join the flight. */
+    NetServiceClients();
+    if (!stNetConfig.lobby && !NetAnyWingmanComing()) {
+        int connected = -1;
+
         SdlNetNotice("Waiting for a wingman to connect...");
-    while (!stNetConfig.lobby && !NetAnyClient()) {
-        NetServiceClients();
-        NetIdle(NULL, 20);
+        while (!NetAnyWingmanComing()) {
+            if (connected != NetAnyClient()) {
+                connected = NetAnyClient();
+                NetShowWait(connected ? "Waiting for the wingman to launch (Esc: alone)"
+                                      : "Waiting for a wingman (Esc: alone)");
+            }
+            if (NetWaitStopped())
+                break;
+            NetServiceClients();
+            NetIdle(NULL, 20);
+        }
+        NetHideWait();
+        if (bNetWaitStopped)
+            SdlNetLog(1, "flying without a wingman, who may still join");
     }
     for (i = 0; i < NET_SHIP_SLOTS; i++)
         astNetClients[i].leftThisMission = 0;
@@ -2831,11 +2943,14 @@ static void NetClientMissionStarting(void)
         return;
     }
     SdlNetLog(1, "asking the host for the briefing");
+    NetShowWait("Waiting for the host (Esc: alone)");
     for (;;) {
         int got = SdlNetPoll(pNetServer, NET_CAT_GAME, &msg);
 
-        if (got < 0) {
-            NetDrop("lost the host while waiting for the briefing");
+        if (got < 0 || (got == 0 && NetWaitStopped())) {
+            NetHideWait();
+            NetDrop(got < 0 ? "lost the host while waiting for the briefing"
+                            : "stopped waiting for the host: flying alone");
             return;
         }
         if (got == 0) {
@@ -2847,6 +2962,7 @@ static void NetClientMissionStarting(void)
             break;
         SdlNetFreeMessage(&msg);
     }
+    NetHideWait();
     nNetEpoch = msg.epoch;
     nNetFrameNumber = msg.frame_number;
     if (!NetTakeBriefing(&msg.briefing_start))

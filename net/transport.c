@@ -803,6 +803,8 @@ NetListener *SdlNetListenTcp(const char *port)
     NetListener *listener;
     NetSocket sock = NET_BAD_SOCKET;
     int on = 1;
+    int off = 0;
+    int pass;
     const char *seats = getenv("WCPLAYERS");
 
     NetStartSockets();
@@ -812,15 +814,25 @@ NetListener *SdlNetListenTcp(const char *port)
     hints.ai_flags = AI_PASSIVE;
     if (getaddrinfo(NULL, port, &hints, &found) != 0)
         return NULL;
-    for (ai = found; ai != NULL; ai = ai->ai_next) {
-        sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (sock == NET_BAD_SOCKET)
-            continue;
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof(on));
-        if (bind(sock, ai->ai_addr, (int)ai->ai_addrlen) == 0 && listen(sock, 5) == 0)
-            break;
-        NetCloseSocket(sock);
-        sock = NET_BAD_SOCKET;
+    /* An IPv6 socket that takes IPv4 too, first: Windows' take IPv6 alone
+     * unless told, and its getaddrinfo can name :: first, where a guest
+     * joining 192.168.x.y found nobody (issue #66). Then the others. */
+    for (pass = 0; pass < 2 && sock == NET_BAD_SOCKET; pass++) {
+        for (ai = found; ai != NULL; ai = ai->ai_next) {
+            if ((ai->ai_family == AF_INET6) != (pass == 0))
+                continue;
+            sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (sock == NET_BAD_SOCKET)
+                continue;
+            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof(on));
+            if ((ai->ai_family != AF_INET6 ||
+                 setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off,
+                            sizeof(off)) == 0) &&
+                bind(sock, ai->ai_addr, (int)ai->ai_addrlen) == 0 && listen(sock, 5) == 0)
+                break;
+            NetCloseSocket(sock);
+            sock = NET_BAD_SOCKET;
+        }
     }
     freeaddrinfo(found);
     if (sock == NET_BAD_SOCKET) {
@@ -907,13 +919,80 @@ void SdlNetCloseListener(NetListener *listener)
     free(listener);
 }
 
-NetStream *SdlNetConnectTcp(const char *host, const char *port)
+static const char szNetGivenUp[] = "given up";
+static const char *pszNetConnectProblem = "";
+
+/* Why a connect failed. */
+static const char *NetConnectProblem(int err)
+{
+    static char text[24];
+
+#ifdef _WIN32
+    if (err == WSAECONNREFUSED)
+        return "refused";
+    if (err == WSAENETUNREACH || err == WSAEHOSTUNREACH)
+        return "unreachable";
+#else
+    if (err == ECONNREFUSED)
+        return "refused";
+    if (err == ENETUNREACH || err == EHOSTUNREACH)
+        return "unreachable";
+#endif
+    SDL_snprintf(text, sizeof(text), "error %d", err);
+    return text;
+}
+
+/* A connect under way, until it is made, fails, runs out of time or idle
+ * gives up: NULL when it is made, else what stopped it. */
+static const char *NetConnectWait(NetSocket sock, double deadline, int (*idle)(void))
+{
+    for (;;) {
+        fd_set writable;
+        fd_set failed;
+        struct timeval wait;
+        int ready;
+
+        FD_ZERO(&writable);
+        FD_SET(sock, &writable);
+        FD_ZERO(&failed);
+        FD_SET(sock, &failed);
+        wait.tv_sec = 0;
+        wait.tv_usec = 50000;
+        ready = select((int)sock + 1, NULL, &writable, &failed, &wait);
+        if (ready > 0) {
+            int err = 0;
+            socklen_t size = sizeof(err);
+
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&err, &size) != 0)
+                err = NetSocketError();
+            return err == 0 ? NULL : NetConnectProblem(err);
+        }
+#ifndef _WIN32
+        if (ready < 0 && errno != EINTR)
+            return NetConnectProblem(errno);
+#else
+        if (ready < 0)
+            return NetConnectProblem(NetSocketError());
+#endif
+        if (SdlNetNowMs() >= deadline)
+            return "no answer";
+        if (idle != NULL && idle())
+            return szNetGivenUp;
+    }
+}
+
+/* The host's game, each of its addresses tried for timeoutMs at most. A
+ * blocking connect to a host whose firewall drops it held the game, its
+ * window unanswered, for 21 s on Windows and two minutes on Linux; idle is
+ * called between looks, and a nonzero return gives up. */
+NetStream *SdlNetConnectTcp(const char *host, const char *port, int timeoutMs, int (*idle)(void))
 {
     struct addrinfo hints;
     struct addrinfo *found;
     struct addrinfo *ai;
     NetSocket sock = NET_BAD_SOCKET;
     NetStream *stream;
+    const char *problem = "no address";
 
     NetStartSockets();
     memset(&hints, 0, sizeof(hints));
@@ -927,15 +1006,25 @@ NetStream *SdlNetConnectTcp(const char *host, const char *port)
         sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (sock == NET_BAD_SOCKET)
             continue;
+        NetSetNonBlocking(sock);
         if (connect(sock, ai->ai_addr, (int)ai->ai_addrlen) == 0)
+            break;
+        problem = NET_WOULD_BLOCK(NetSocketError())
+            ? NetConnectWait(sock, SdlNetNowMs() + timeoutMs, idle)
+            : NetConnectProblem(NetSocketError());
+        if (problem == NULL)
             break;
         NetCloseSocket(sock);
         sock = NET_BAD_SOCKET;
+        if (problem == szNetGivenUp)
+            break;
     }
     freeaddrinfo(found);
-    if (sock == NET_BAD_SOCKET)
+    pszNetConnectProblem = sock == NET_BAD_SOCKET ? problem : "";
+    if (sock == NET_BAD_SOCKET) {
+        SdlNetLog(1, "%s port %s: %s", host, port, problem);
         return NULL;
-    NetSetNonBlocking(sock);
+    }
     NetSetNoDelay(sock);
     NetSetNoSigPipe(sock);
     stream = NetNewStream();
@@ -946,6 +1035,12 @@ NetStream *SdlNetConnectTcp(const char *host, const char *port)
     stream->sock = sock;
     stream->authSeen = 1;
     return stream;
+}
+
+/* Why the last SdlNetConnectTcp reached no game: "refused", "no answer"... */
+const char *SdlNetConnectProblem(void)
+{
+    return pszNetConnectProblem;
 }
 
 /* The room with that code, joined by the lobby (lobby.c), which keeps it
