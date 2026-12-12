@@ -145,6 +145,17 @@ function flightOver() { setTimeout(() => hall.reopen(), 0); }
 var briefingAsked = null;   // (var: a log line can come before this file has run this far)
 function noticeWaiting(line) {
   let m;
+  if (/^wcnet: (wrong password|no password from)/.test(line)) {
+    // (net/transport.c: a game of the room's has another password than ours, or one and ours none)
+    setTimeout(() => {
+      // (a host's game closes the link of a guest with another password, or none, and flies on with the others: nothing
+      // of this page's to change; a guest's is the one turned away)
+      const text = isHost() ? "A guest's game came with another password than this one's, or none: its link was closed."
+        : "A game in this room has another password than this one's: the pilots must tick Private and type the same password (or none) before flying. Reload the page to fly again.";
+      chatLine(text, "sys"); status(text);
+    }, 0);
+    return;
+  }
   if ((m = /^wcnet: waiting on the other player, (.*), at the briefing$/.exec(line))) {
     setTimeout(() => { chatLine(`Waiting on the other player (${esc(m[1])})…`, "sys"); status(`Waiting on the other player (${m[1]}) at the briefing…`); }, 0);
   } else if ((m = /^wcnet: the wait: (.*)$/.exec(line))) {
@@ -1253,6 +1264,40 @@ let joystickPort = false;  // (the launch put the game port in: a pad was picked
 let seeking = false;  // ("Join open game" is asking the lobby)
 const PRIVATE_KEY = "wc:private";
 const privateOn = () => $("private").checked;  // (the room is kept out of "Join open game")
+// A private room's password, as dosbox3d's page has it (its 4b36d159 and ec18c20f): the box beside Private, there only
+// while Private is ticked, and the game's WCPASSWORD at its launch (Auth: each game takes nothing from a link whose other
+// side gave another password, or none).  The pages say only that the room has one (hello's `pw`), never which; 64
+// characters, as the native games' WCPASSWORD.
+const roomPassword = () => (privateOn() ? $("roomPassword").value.trim().slice(0, 64) : "");
+const showPassword = () => { $("roomPassword").hidden = !privateOn(); };
+// The password is settled in the room, before anyone flies: a hello says whether the pilot's game has one (`pw`).  A
+// guest whose game has one says it to the host (seat 0) alone, and only to a host whose hello says it has one ({t: "pw",
+// p}, as the game's own link would at flight).  A host with one answers a guest with another, or none, {t: "password",
+// ok: false}: that guest leaves the room and is told why.  A host with none turns nobody away, and its guests' games fly
+// without theirs (start: WCPASSWORD), so whatever they typed lets them in.  The native port's lobby (net/lobby.c) and
+// dosbox3d's page do the same.  With no password nothing more is said than before.
+const passwordLine = (pw) => (pw ? `You have set password of length ${[...pw].length}` : "You have no password set");
+function refusePassword(seat) {
+  sendLobby({ t: "password", ok: false }, seat);
+  chatLine(`${esc(lobby.names.get(seat) || `Player ${seat + 1}`)} has another password, or none: turned away`, "sys");
+}
+function passwordRefused() {
+  if (lobby.pwRefused) return;
+  lobby.pwRefused = true;
+  const host = lobby.names.get(0) || "The host";
+  const why = roomPassword() ? `${host}'s game has another password: type the same one beside Private, then join again`
+                             : `${host}'s game has a password: tick Private, type it beside it, then join again`;
+  // (a game already running cannot leave without a reload: its links are refused at flight, and the pilot told here)
+  if (running) { chatLine(esc(why), "sys"); return; }
+  const code = lobby.game ? lobby.game.code : "";
+  leaveRoom();
+  if (code && !$("room").value) $("room").value = code;
+  $("private").checked = true;
+  showPassword();
+  topNote(`Left room ${code}: wrong password`, why);
+  status(why);
+  $("roomPassword").focus();
+}
 const myName = () => $("callsign").value.trim() || given.name;
 const isHost = () => lobby.game && lobby.game.selfId === 0;
 // A room of one (Players 1): the page's own, with no lobby server and no
@@ -1332,6 +1377,8 @@ const sayHello = (to, reply) => sendLobby({ t: "hello", name: myName(), flying: 
   // (the room's Private as its maker set it, and when: said by every page in it, the latest kept -- an open room goes
   // on after its maker left, and its newcomer in seat 1 knows no more of it than the others say: roomPrivate)
   roomPrivate: lobby.roomPrivate ? lobby.roomPrivate.on : undefined, privAt: lobby.roomPrivate ? lobby.roomPrivate.at : undefined,
+  // (this page's game will ask for a password: a pilot with none typed is shown the box and told)
+  pw: roomPassword() ? true : undefined,
   ...buildFields() }, to);
 
 // Another page in the room is another version (build.js): a line once a seat and a verdict, nothing when the same.  A
@@ -1759,6 +1806,20 @@ function onLobbyEvent(ev) {
           renderMission();
         }
         if (ev.from === 0) lobby.hostPrivate = m.private === true;
+        // (a pilot of the room whose game has a password, and ours has none: the box is shown and the pilot told, once)
+        if (m.pw === true && !roomPassword() && !lobby.pwAsked) {
+          lobby.pwAsked = true;
+          $("private").checked = true;
+          showPassword();
+          chatLine(`${esc(lobby.names.get(ev.from) || m.name || "A pilot")}'s game has a password: type the same one in the box beside Private before flying.`, "sys");
+        }
+        // (the room's password: refusePassword)
+        if (ev.from === 0 && !isHost()) {
+          lobby.hostPw = m.pw === true;
+          if (m.pw === true && roomPassword()) sendLobby({ t: "pw", p: roomPassword() }, 0);
+        } else if (isHost() && roomPassword() && m.pw !== true) {
+          refusePassword(ev.from);
+        }
         if (typeof m.roomPrivate === "boolean" && typeof m.privAt === "number" && (!lobby.roomPrivate || m.privAt > lobby.roomPrivate.at)) lobby.roomPrivate = { on: m.roomPrivate, at: m.privAt };
         if (ev.from === 0 && !isHost() && typeof m.capHull === "boolean" && m.capHull !== lobby.capHull) {
           lobby.capHull = m.capHull;
@@ -1772,6 +1833,10 @@ function onLobbyEvent(ev) {
         void voice.signal(ev.from, m.data);
       } else if (m.t === "chat") {
         chatLine(`<span class="name">${esc(m.name)}:</span> ${esc(m.text)}`);
+      } else if (m.t === "pw" && isHost() && roomPassword()) {
+        if (String(m.p ?? "").trim().slice(0, 64) !== roomPassword()) refusePassword(ev.from);
+      } else if (m.t === "password" && ev.from === 0 && !isHost() && m.ok === false) {
+        passwordRefused();
       } else if (m.t === "start" && ev.from === 0 && !running) {
         if (typeof m.game === "string" && m.game) lobby.games.set(0, m.game);
         lobby.mission = parseMission(m.mission);
@@ -2071,6 +2136,7 @@ async function joinRoom({ create = true, game = null } = {}) {
     if (solo) chatLine(`You are ${esc(myName())}, alone in room ${esc(code)}: Fly starts the game as it is, with its own wingman.`, "sys");
     else chatLine(`You are ${esc(myName())}, player ${esc(game.selfId + 1)} of ${esc(game.maxPlayers)} in room ${esc(code)}${game.selfId === 0 ? " (host)" : ""}. "Copy link" to play with friends.`, "sys");
     log(solo ? `lobby: room ${code} for one (no lobby server)` : `lobby: joined room ${code} as player ${game.selfId} of ${game.maxPlayers}`);
+    if (!solo) log(passwordLine(roomPassword()));
     renderRoster(); updateActions();
     if (PHONE) scrollToFly();           // (and no focus in the chat's box: it would raise the phone's keyboard)
     else $("chatInput").focus();
@@ -2174,7 +2240,9 @@ $("advertise").addEventListener("click", () => { if (lobby.game) void hall.adver
 // have become confused how others could not join using join open game when
 // that button was accidentally ticked"); what an earlier page kept goes.
 try { localStorage.removeItem(PRIVATE_KEY); } catch (e) { /* nothing kept */ }
-$("private").addEventListener("change", () => { if (lobby.game && lobby.madeRoom) lobby.roomPrivate = { on: privateOn(), at: Date.now() }; sayHello(); });
+$("private").addEventListener("change", () => { showPassword(); if (lobby.game && lobby.madeRoom) lobby.roomPrivate = { on: privateOn(), at: Date.now() }; sayHello(); });
+$("roomPassword").addEventListener("change", () => { if (lobby.game) sayHello(); });
+showPassword();
 // The room this page offers to a pilot looking for an open game, or null.
 function openRoom() {
   const g = lobby.game;
@@ -2281,7 +2349,8 @@ function leaveRoom() {
   voice.stopAll();
   if (lobby.unsubscribe) lobby.unsubscribe();
   if (lobby.game) { try { lobby.game.close(); } catch (e) { /* gone */ } }
-  lobby.game = null; lobby.unsubscribe = null; lobby.adopted = false; lobby.backlog = []; lobby.hostPrivate = false; lobby.roomPrivate = null;
+  lobby.game = null; lobby.unsubscribe = null; lobby.adopted = false; lobby.backlog = []; lobby.hostPrivate = false; lobby.roomPrivate = null; lobby.pwAsked = false;
+  lobby.hostPw = undefined; lobby.pwRefused = false;
   if (lobby.seatsBefore) { $("seats").value = lobby.seatsBefore; lobby.seatsBefore = null; }
   // (this browser's own Ships choice back: a room's maker's was taken while in its room)
   try { const v = localStorage.getItem(PRIV_CREW_KEY); lobby.privCrew = PRIV_CREWS.includes(v) ? v : "own"; } catch (e) { lobby.privCrew = "own"; }
@@ -2904,6 +2973,9 @@ async function start(fromGesture) {
     if (fpsInForce()) env.WCFPS = String(fpsInForce());
     if (together && lobbyCapHull() && lobby.capHull) env.WCCAPHULL = String(CAP_HULL);
     if (cfg.callsign && !solo) env.WCCALLSIGN = cfg.callsign;
+    // (a guest of a host whose game has no password flies without its own: refusePassword)
+    if (together && roomPassword() && (isHost() || lobby.hostPw !== false)) env.WCPASSWORD = roomPassword();
+    if (together) log(passwordLine(env.WCPASSWORD || "") + (roomPassword() && !env.WCPASSWORD ? " (the host has none: the game flies without yours)" : ""));
     env.WCGAME = source.game.id;     // (the game this run is for: the TIE demo's room lives from the boot on, wcnet_tiedemo.cpp)
     if (isTie()) env.WCNET_TIE_MOUSE = tfFlight();
     // (each flight starts with the lasers' recharge one step up, wcnet_tie_controls.cpp: a phone or a tablet has no F9,
