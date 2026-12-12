@@ -86,6 +86,16 @@ function signalingUrl(server) {
   return u.toString();
 }
 const fail = (code, message) => Object.assign(new Error(message), { code });
+// The lobby server's "joined", checked as the lobbylink client checks it: whole numbers for the seats, ours one of
+// them, and the players the room's.
+const validJoined = (j) =>
+  Number.isInteger(j.maxPlayers) && j.maxPlayers >= 1 && j.maxPlayers <= 65535 &&
+  Number.isInteger(j.selfId) && j.selfId >= 0 && j.selfId < j.maxPlayers &&
+  (j.code === undefined || typeof j.code === "string") && (j.resumeToken === undefined || typeof j.resumeToken === "string") &&
+  (j.players === undefined || (Array.isArray(j.players) && j.players.length <= j.maxPlayers &&
+    j.players.every((p) => typeof p === "object" && p !== null && Number.isInteger(p.id) && p.id >= 0 && p.id < j.maxPlayers))) &&
+  (j.iceServers === undefined || (Array.isArray(j.iceServers) && j.iceServers.every((s) => typeof s === "object" && s !== null)));
+
 // The lobby server did not answer (these are the lobbylink client's codes
 // too), and what a pilot is told then: no page depends on that one server.
 export const serverDown = (code) => ["connection-failed", "connection-closed", "connection-lost", "connect-timeout", "invalid-server-url"].includes(code);
@@ -182,7 +192,8 @@ class HallNet {
           let r = this.token ? await seatIn(this.code, this.token) : full;
           // ... or the first of the row with a seat.
           for (let n = 0; n < this.lobbies && r.type !== "joined" && r.code === "room-full"; n++) r = await seatIn(lobbyCode(n, this.base), "");
-          if (r.type === "joined") done(null, r);
+          if (r.type === "joined" && validJoined(r)) done(null, r);
+          else if (r.type === "joined") done(fail("invalid-message", "the lobby server's answer was not one"));
           else done(fail(r.code || "error", r.code === "room-full" ? "every lobby is full" : r.message || "the lobby server refused"));
         } catch (e) { done(fail("connection-failed", String(e && e.message ? e.message : e))); }
       };
@@ -355,7 +366,8 @@ class HallNet {
       } else if (payload.kind === "ice") {
         const link = this.links.get(from);
         if (!link) return;
-        if (link.pending) link.pending.push(payload.candidate);
+        // (candidates wait for the offer's answer; a link has a few dozen at most, and no more than 256 wait)
+        if (link.pending) { if (link.pending.length < 256) link.pending.push(payload.candidate); }
         else await link.pc.addIceCandidate(payload.candidate || undefined).catch(() => { /* a candidate of an older attempt */ });
       }
     } catch (e) { this.log(`lobby: connecting to pilot ${from + 1}: ${e && e.message ? e.message : e}`); }
@@ -722,7 +734,8 @@ export function initHall(opts) {
     gog.href = "https://www.gog.com/en/game/wing_commander_35th_anniversary_edition";
     gog.target = "_blank";
     gog.rel = "noopener";
-    line("sys", "Please download Wing Commander from ", gog,
+    if (opts.greeting) sys(opts.greeting);      // (a site with a heading of its own: web/site.js's TITLE)
+    else line("sys", "Please download Wing Commander from ", gog,
          " or start a room to play Retro Vega. Click advertise to post your room here for others to join.");
     if (net.code !== code) sys(`This is the lobby ${net.code}: the ones before it are full.`);
     if (!typedName().ok && typedName().why !== "empty") sys(`Your callsign is not shown here (${whyText(typedName().why)}): you are ${myName()}.`);

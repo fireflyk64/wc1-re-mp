@@ -19,6 +19,7 @@ COPIES = {
     "web/usbpad.js": "web/page/usbpad.js",
     "web/voice.js": "web/page/voice.js",
     "web/savezip.js": "web/page/savezip.js",
+    "web/lazyfile.js": "web/page/lazyfile.js",
     "retrovega/web/touch.js": "web/page/touch.js",
     "retrovega/web/touch.css": "web/page/touch.css",
     "src/wclobby_web.js": "web/wclobby.js",
@@ -39,36 +40,35 @@ export const buildFields = () => ({ build: "dev" });"""),
   return "same";
 }"""),
     ]),
+    # (this site's choices: no optional games; both of a split screen's games from here, and none of them this game's:
+    # the split frame on another site runs dosbox3d's page, not this one)
+    "web/site.js": ("web/page/site.js", [
+        ("""export const SPLIT_SITE = "https://wolf3d59.github.io/splitframe/";""", """export const SPLIT_SITE = "";"""),
+        ("""export const SPLIT_SITE_GAMES = ["wc1", "wc2", "priv", "tv"];""", """export const SPLIT_SITE_GAMES = [];"""),
+    ]),
     "web/inno-worker.js": ("web/page/inno-worker.js", [
         ("""import createInnoextract from "./innoextract.js";""",
          """import createInnoextract from "./innoextract.js";
 import { gameRoot, keepPath } from "./gamefiles.js";"""),
-        ("""    const dirs = gameDirs(paths, detect);
-    const withDisc = new Set(discs.map((d) => d.toUpperCase()));
-    const dirOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
-    const discGame = paths.some((p) => dirs.includes(dirOf(p)) && withDisc.has(p.slice(p.lastIndexOf("/") + 1).toUpperCase()));
-    const big = discGame ? bigFilesOutside(dirs, paths, sizes) : [];
-    if (dirs.length) log(`${paths.length} files in the installer: unpacking only ${dirs.join(", ")}${big.length ? ` and ${big.join(", ")}` : ""}`);
-    const FS = await run(["--extract", ...common, ...[...dirs, ...big].flatMap((d) => ["--include", "/" + d]), "--output-dir", "/out"], log);""",
+        # (dosbox3d's unpack, with its writes to the browser's own storage for the big games, whole: the port's
+        # takes the game's data only and keeps it all in memory)
+        ("""    const dirs = gameDirs(paths, detect);""",
+         """    const streamed = new Map([...targets.values()].map((t) => [t.path.toUpperCase(), t]));""",
          """    // (wc1-re's page: the game's data, by gamefiles.js's rule: the Kilrathi Saga's GAMEDAT and STREAMS, or the DOS
-    // release's GAMEDAT, without the videos the port does not play)
+    // release's GAMEDAT, without the videos the port does not play; nothing goes to the browser's own storage)
     const root = gameRoot(paths);
     const prefix = root ? root + "/" : "";
     const take = root === null ? [] : paths.filter((p) => p.toUpperCase().startsWith(prefix.toUpperCase()) && keepPath(p.slice(prefix.length)));
     if (take.length) log(`${paths.length} files in the installer: unpacking ${take.length} of ${root || "its top"}`);
-    const FS = await run(["--extract", ...common, ...take.flatMap((p) => ["--include", "/" + p]), "--output-dir", "/out"], log);"""),
+    const FS = await run(["--extract", ...common, ...take.flatMap((p) => ["--include", "/" + p]), "--output-dir", "/out"], log);
+    const streamed = new Map();"""),
     ]),
     "web/wc.js": ("web/page/wc.js", [
         ("""import { loadSo3 } from "./so3.js";\n""", None),
         ("""import { createSetProvider, readTarGz } from "./rvsets.js";\n""", None),
         ("""const rvSets = createSetProvider({ base: "rv/", root: GAME_ROOT, status, log });\n""", None),
         ("""const DEMOS = [
-  { id: "rv", title: "RetroVega", builtin: true },
-  { id: "rap", file: "1rap12.zip", title: "Raptor's shareware" },
-  { id: "tv", file: "3dtv12.zip", title: "Terminal Velocity's shareware" },
-  { id: "tiedemo", file: "TIE_Fighter_Preview__Dodge_Neon.zip", title: "the TIE Fighter demo", from: "the Internet Archive",
-    url: "https://archive.org/cors/StarWarsTIEFighter_1020/TIE_Fighter_Preview__Dodge_Neon.zip" },
-];""", """const DEMOS = [];   // (wc1-re's page: its one game is the player's own)
+  { id: "rv", title: "RetroVega", builtin: true },""", """].filter((d) => d.builtin || gameById(d.id));   // (a site's optional games only where it has them: web/site.js)""", """const DEMOS = [];   // (wc1-re's page: its one game is the player's own)
 // The game's language (Options), kept in this browser.
 try { $("language").value = localStorage.getItem("wc1re:language") || ""; } catch (e) { /* the default */ }
 $("language").addEventListener("change", () => {
@@ -139,26 +139,14 @@ $("language").addEventListener("change", () => {
     const language = $("language").value;
     Module.callMain([...(language ? [`--language=${language}`] : []), ...(query.get("cmd") || "").split(" ").filter(Boolean)]);
 """),
-        # (a lobby server's numbers, escaped as its words are: ?server= takes any server)
-        ("""you are player ${game.selfId + 1} of it now""",
-         """you are player ${esc(game.selfId + 1)} of it now"""),
-        ("""player ${game.selfId + 1} of ${game.maxPlayers} in room ${esc(code)}""",
-         """player ${esc(game.selfId + 1)} of ${esc(game.maxPlayers)} in room ${esc(code)}"""),
-        # (the page's policy allows no inline handler: the canvas's is here)
-        ("""const canvas = $("canvas");
-""", """const canvas = $("canvas");
-canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-"""),
     ]),
     "web/index.html": ("web/page/index.html", [
         ("""<title>Wing Commander multiplayer in the browser</title>""",
          """<title>Wing Commander in the browser: wc1-re</title>"""),
         ("""    <span class="sub">cooperative multiplayer in the browser</span>""",
          """    <span class="sub">wc1-re's port, cooperative in the browser &middot; <a href="https://github.com/neuromancer/wc1-re" target="_blank" rel="noopener">source</a> &middot; <a href="https://fireflyk64.github.io/dosbox/" target="_blank" rel="noopener" title="dosbox3d's page: the DOS games, Wing Commander's too, in DOSBox, in the same lobby">other DOS games</a></span>"""),
-        ("""        <div class="dzrow"><span class="dztitle">Drop your GOG installer or game .zip here</span>
-          <input type="file" id="gamefile" accept=".zip,.exe,.iso,application/zip,application/octet-stream">
-          <button type="button" class="secondary" id="gamefileButton" title="Pick the file on your computer: a GOG installer (.exe) as you downloaded it, a .zip of your game's folder, or a CD's image (.iso)">Choose file&hellip;</button></div>
-        <div class="dzwhat">Wing Commander I and II, Privateer, Armada, TIE Fighter, X-Wing, the full Raptor and Terminal Velocity: GOG's installer (<code>setup_&hellip;.exe</code>) as you downloaded it, or a <b>.zip</b> of the game's folder (X-Wing Collector's CD: its <b>.iso</b> works by itself too). Drag it anywhere onto this page, or choose it. Nothing is uploaded: the files are unpacked and kept in this browser only.</div>""",
+        ("""        <div class="dzrow"><span class="dztitle">Drop your GOG installer or game .zip here</span>""",
+         """the files are unpacked and kept in this browser only.</div>""",
          """        <div class="dzrow"><span class="dztitle">Drop your GOG installer or game .zip here</span>
           <input type="file" id="gamefile" accept=".zip,.exe,application/zip,application/octet-stream">
           <button type="button" class="secondary" id="gamefileButton" title="Pick the file on your computer: a GOG installer (.exe) as you downloaded it, or a .zip of your game's folder">Choose file&hellip;</button></div>
@@ -172,7 +160,6 @@ canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 """, """<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
 """),
-        (' oncontextmenu="event.preventDefault()"', ""),
     ]),
 }
 
@@ -216,6 +203,10 @@ GAMEFILES_HEAD = '''// Bringing your own game files: everything stays in the bro
 // folder with GAMEDAT/MODULE.000, the Kilrathi Saga's (STREAMS beside it) before the DOS release's, wherever it
 // lies in a drop.  GOG's "Wing Commander: 35th Anniversary Edition" installer holds both (Kilrathi_Saga/ and DOS/),
 // "Wing Commander - Legacy Edition" the DOS release.
+
+// (dosbox3d's install and cache keep the big games' files in the browser's own storage, lazyfile.js; this game's
+// never are, but the code that copes with them is dosbox3d's as it is)
+import { OpfsBytes, isOpfs, opfsRemove } from "./lazyfile.js";
 
 '''
 

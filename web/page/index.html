@@ -5,6 +5,7 @@
 <title>Wing Commander in the browser: wc1-re</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="./touch.css">
 <style>
@@ -271,6 +272,21 @@
   #saveButtons .pick { color: var(--amber); cursor: pointer; text-decoration: underline; }
   #saveButtons input[type=file] { display: none; }
   #saveStatus { color: var(--muted); font-size: 12px; }
+  /* the split view (web/wc.js splitFrames): two games side by side, each a frame of this page -- Wing Commander's
+     here (/dosbox?split), Terminal Velocity's on its one-game page (scripts/make-quick-pages.py has these too) */
+  #splitView { position: fixed; inset: 0; z-index: 1000; background: #000; display: flex; flex-direction: column; outline: none; }
+  #splitBar { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; padding: 4px 10px; font-size: 12px; color: var(--muted); }
+  #splitBar b { color: var(--green); }
+  #splitBar button { font-size: 12px; padding: 2px 10px; }
+  #splitState { margin-left: auto; color: var(--green); }
+  #splitPair { flex: 1; display: flex; min-height: 0; }
+  #splitPair iframe { flex: 1; border: 0; min-width: 0; background: #000; }
+  body.splitting { overflow: hidden; }
+  /* a Wing Commander split screen's game: its picture alone, as large as its frame allows; the page under it unseen */
+  body.splitwc { overflow: hidden; background: #000; visibility: hidden; }
+  body.splitwc #screen, body.splitwc #screen * { visibility: visible; }
+  body.splitwc #screen { position: fixed; inset: 0; width: 100vw; height: 100vh; max-width: none; margin: 0; z-index: 50; background: #000; }
+  body.splitwc #canvas { width: 100%; height: 100%; max-width: none; max-height: none; aspect-ratio: auto; object-fit: contain; outline: none; }
 </style>
 </head>
 <body>
@@ -311,7 +327,8 @@
           Exact shareware files (<a href="demos/1rap12.zip">1rap12.zip</a>, <a href="demos/3dtv12.zip">3dtv12.zip</a>).
           Full games: <a href="https://store.steampowered.com/app/358360/" target="_blank" rel="noopener">Raptor, 1994 Classic Edition</a> (Steam: right-click it in your library, <b>Manage &rsaquo; Browse local files</b>, zip the folder; drop the zip on the box above).
           <a href="https://www.gog.com/en/game/terminal_velocity_boosted_edition" target="_blank" rel="noopener">Terminal Velocity</a> (GOG: in the Boosted Edition go to "Terminal Velocity Legacy": drop its installer, <b>setup_terminal_velocity_1.2_&hellip;.exe</b>).
-          TIE Fighter demo: get the <a href="https://www.gog.com/en/game/star_wars_tie_fighter_special_edition" target="_blank" rel="noopener">full version</a> (GOG: drop its Collector's CD (1995) installer on the box above).
+          TIE Fighter demo: get the <a href="https://www.gog.com/en/game/star_wars_tie_fighter_special_edition" target="_blank" rel="noopener">full version</a> (GOG: drop its Collector's CD (1995) installer on the box above;
+          <a href="https://store.steampowered.com/app/355250/" target="_blank" rel="noopener">Steam</a>: right-click <b>STAR WARS: TIE Fighter Special Edition</b> in your library, <b>Manage &rsaquo; Browse local files</b>, zip the whole <b>collectors_cd</b> folder (its <b>game.fil</b> is the CD: no renaming needed); drop the zip on the box above).
           <a href="https://www.gog.com/en/game/star_wars_xwing_special_edition" target="_blank" rel="noopener">X-Wing</a> (GOG: the Collector's CD (1994) of the Special Edition; or your own CD: its image, or a zip of the installed folder with the CD's files in it).
           <a href="https://www.gog.com/en/game/wing_commander_armada" target="_blank" rel="noopener">Wing Commander: Armada</a> (GOG: drop the offline installer to add Armada and Proving Grounds).</p>
       </details>
@@ -422,6 +439,8 @@
       <div id="lobby" hidden>
         <div id="missionRow">
           <label title="The mission the host picked for everyone">Mis <select id="mission"></select></label>
+          <label hidden title="The ship pilot 1 (the host) flies in the picked mission, instead of the mission's own (the host's choice, before the launch)">Ship 1 <select id="shipPick1"></select></label>
+          <label hidden title="The ship pilot 2 flies in the picked mission: the mission's wingman's ship made that type, on every machine (the host's choice, before the launch)">Ship 2 <select id="shipPick2"></select></label>
           <label title="The connection: how the host's game and the wingmen's exchange their frames. Low latency (the default): each wingman's game waits for every one of the host's frames, the host runs at most six frames ahead (nearby players); high latency: the wingmen's games pace themselves and take the host's frames as they come, the host runs further ahead (far-away players, a connection with spikes); auto: the host's game measures the connection and switches by itself, which has proved disruptive. The host decides, also while flying; /latency low, /latency high and /latency auto in the chat do the same">Conn
             <select id="latency" class="terse"><option value="low" data-long="fast (low latency)">fast</option><option value="high" data-long="far away (high latency)">far away</option><option value="auto" data-long="auto (not recommended)">auto</option></select></label>
           <label id="fpsLabel" hidden title="Frames a second in flight. Wing Commander moves everything a step a frame, so this is the game's speed: 20 is the default, and some missions were made for a slower one. Any whole number from 8 to 60; the host types it before the launch">FPS
@@ -440,35 +459,34 @@
           <label class="check" id="fullStartLabel" title="Fly opens the game full screen. Each pilot's own choice, kept while this tab is open; the Full screen button beside Fly does it any time, and holding Esc leaves it"><input type="checkbox" id="fullStart" checked> Full screen</label>
           <label class="check" id="privHiresLabel" hidden title="Privateer at 640 x 400 in flight, each of the game's pixels 2 x 2: the ships from their full art at twice the detail, the lasers sharp, the target box a pixel wide. Your own screen only. The ` key cycles it while you fly: all, the space alone, off (with Voice on push to talk that key talks: Shift+` cycles it then, as it does at any time, and these boxes work while flying too). Ticked unless you untick it (remembered in this browser); unticked, none of it runs. If Privateer ever misbehaves, the page opened with ?privclassic=1 runs it as it was, without this or its speed-ups"><input type="checkbox" id="privHires" checked> High resolution (2x)</label>
           <label class="check" id="privHiresCockpitLabel" hidden title="With High resolution: the cockpit too, its window's edge smooth, the crosshair, the radar's rings and the other lines one pixel wide. Unticked: only the space (the ships, the lasers, the target box) in high resolution, the cockpit, crosshair and radar the game's own pixels. Remembered in this browser"><input type="checkbox" id="privHiresCockpit" checked> Hi-res cockpit</label>
-          <label class="check" id="armHiresLabel" hidden title="Armada at 640 x 400 in flight: the game draws its own scene at twice the detail (ships, explosions, stars a fine pixel each, ships seen from much farther out), the reticle and the target's box in thin lines, the cockpit and instruments as they are. The game's own frame rate and behaviour are kept. The strategy map one level out: four times as much of the sector at once, every icon at its own size; the mouse wheel steps between the game's own map, one level out and further out still (nine times the game's). Your own screen only. The ` key flips it (or Shift+`, which is the one with Voice on push to talk). Still being worked on, so off unless ticked. Remembered in this browser"><input type="checkbox" id="armHires"> High resolution (2x)</label>
+          <label class="check" id="armHiresLabel" hidden title="Armada at 640 x 400 in flight: the fighters at twice the detail (seen from much farther out), the reticle and the target's box in thin lines; the carriers, stars, planets, shots, explosions, cockpit and instruments the game's own pixels, doubled. The game's own frame rate and behaviour are kept. The strategy map one level out: four times as much of the sector at once, every icon at its own size; the mouse wheel steps between the game's own map, one level out and further out still (nine times the game's). Your own screen only. The ` key flips it (or Shift+`, which is the one with Voice on push to talk). Still being worked on, so off unless ticked. Remembered in this browser"><input type="checkbox" id="armHires"> High resolution (2x)</label>
           <label class="check" id="wcHiresLabel" hidden title="Wing Commander at 640 x 400 in flight, each of the game's pixels 2 x 2: the ships from their own art at twice the detail, the gunsight and the target's box in thin lines, the cockpit's screens in a finer font, the shields' arcs in thin lines. The Secret Missions 2, Wing Commander II and its Special Operations too. Your own screen only. While you fly the ` key cycles it: all, the space alone (the game's own letters), the game's own picture (with Voice on push to talk that key talks: Shift+` cycles it then). Off unless ticked (remembered in this browser); unticked, none of it runs and the game is exactly as it was. Still being worked on"><input type="checkbox" id="wcHires"> High resolution (2x)</label>
           <label class="check" id="privMouseLabel" hidden title="Privateer's mouse flying (the game's options, Alt+O: MOUSE). Unticked: pushing the mouse up raises the nose, the ship turning toward the pointer both ways. Ticked: the game's own way, the mouse as a flight stick (pushed up, the nose goes down). Works while flying too; remembered in this browser"><input type="checkbox" id="privMouseInvert"> Invert mouse</label>
-          <label id="privFaceLabel" hidden title="Your face on the others' comm screens when you talk (the 0 key), and what the game takes your ship for there. Remembered in this browser; change it before any launch">Face
+          <label id="privFaceLabel" hidden title="Your face on the others' comm screens when you talk (the 0 key), and what the game takes your ship for there: a merchant, a militia pilot, a Confed officer or a bounty hunter, F a woman, M a man. Remembered in this browser; change it before any launch">Face
             <select id="privFace">
-              <option value="MER_DP:47">Merchant (woman)</option>
-              <option value="MER_DP:14">Merchant (man)</option>
-              <option value="MIL_AA:33">Militia pilot (woman)</option>
-              <option value="MIL_AA:-1">Militia pilot (man)</option>
-              <option value="CON_SA:33">Confed officer (woman)</option>
-              <option value="CON_SA:-1">Confed officer (man)</option>
-              <option value="BOU_AA:33">Hunter (woman)</option>
-              <option value="BOU_AA:-1">Hunter (man)</option>
+              <option value="MER_DP:47">Merchant F</option>
+              <option value="MER_DP:14">Merchant M</option>
+              <option value="MIL_AA:33">Militia F</option>
+              <option value="MIL_AA:-1">Militia M</option>
+              <option value="CON_SA:33">Confed F</option>
+              <option value="CON_SA:-1">Confed M</option>
+              <option value="BOU_AA:33">Hunter F</option>
+              <option value="BOU_AA:-1">Hunter M</option>
             </select></label>
-          <label id="privFFLabel" hidden title="Privateer: whether the pilots' guns and missiles hurt each other's ships. Targeting each other: only when both pilots have the other targeted (T), a fight agreed on; otherwise your shots pass through the other pilot's ship harmlessly. Pilots' ships ramming each other never hurt. The host's choice counts for the whole room. Remembered in this browser">Friendly fire
+          <label id="privFFLabel" hidden title="Privateer: whether the pilots' guns and missiles hurt each other's ships. Target: only when both pilots have the other targeted (T), a fight agreed on; otherwise your shots pass through the other pilot's ship harmlessly. Pilots' ships ramming each other never hurt. The host's choice counts for the whole room. Remembered in this browser">Friendly fire
             <select id="privFF">
-              <option value="targeted">only when targeting each other</option>
-              <option value="always">always</option>
-              <option value="never">never</option>
+              <option value="targeted">Target</option>
+              <option value="always">Always</option>
+              <option value="never">Never</option>
             </select></label>
-          <label id="privCrewLabel" hidden title="Privateer: how the room flies. Own ships: everybody flies their own ship and career, meeting in space. One ship, crewed: the host flies its ship and the others man its turrets (the Orion's and the Centurion's tail turret, the Galaxy's two; up to 6 in the room, those past the turrets as passengers). A gunner keeps its own game, money and bases' screens, lands where the pilot lands, and its Launch takes it to the pilot: into the turret while the pilot flies, else to the pilot's base. The host's choice, before the launch. Remembered in this browser">Ships
-            <select id="privCrew">
-              <option value="own">everyone their own</option>
-              <option value="crew">one ship, crewed</option>
-            </select></label>
+          <label id="privWavesLabel" hidden title="Privateer: the enemy waves when several pilots fly together. Med (medium, the default): more enemies for more pilots (+1 for 2-3 pilots at a nav point, +2 for 4-5, +3 for 6 or more), each one made by the game of the pilot it goes after: no lag in its fight, and that pilot's taunts reach it. Easy: every wing as the mission or the encounter makes it in a game of one. Hard: every enemy wing doubled (at least the medium's extras), all of it after the pilot whose game runs the nav point. The host's choice counts for the whole room. Remembered in this browser">Waves
+            <select id="privWaves"><option value="easy">Easy</option><option value="medium" selected>Med</option><option value="hard">Hard</option></select></label>
           <label id="tvCraftLabel" hidden title="The craft the host flies as, in the others' games (the host's choice, before a launch): the TV-202, a craft of the game's own, or each level's own craft. A model the game lacks is drawn as the level's own craft">Host's craft
             <select id="tvCraftHost"><option value="ship.bin">TV-202</option><option value="icebrd.bin">Ymir IceRider</option><option value="snowftr.bin">Ymir SnowScout</option><option value="hawk.bin">Hawk</option><option value="gull1.bin">Gull</option><option value="planet">the level's own craft</option></select></label>
           <label id="tvCraftGuestLabel" hidden title="The craft every other pilot flies as, in the others' games (the host's choice, before a launch)">Wingmen's craft
             <select id="tvCraftGuest"><option value="ship.bin">TV-202</option><option value="icebrd.bin">Ymir IceRider</option><option value="snowftr.bin">Ymir SnowScout</option><option value="hawk.bin">Hawk</option><option value="gull1.bin">Gull</option><option value="planet">the level's own craft</option></select></label>
+          <label id="rapOutLabel" hidden title="Raptor: a pilot shot down is out alone (the others fly on, and the pilot joins them again at the next launch, caught up), or the wave ends for everybody flying it. The word of the room's lowest seat counts. Remembered in this browser">Shot down
+            <select id="rapOut"><option value="one">only that pilot is out</option><option value="all">the wave ends for everybody</option></select></label>
           <label class="check" id="capHullLabel" hidden title="Capital ships (carriers, destroyers, cruisers, transports, friend and foe) take three times the damage before they are destroyed. The host picks it before the launch"><input type="checkbox" id="capHull"> Capship hull</label>
           <div class="hint" id="missionHint"></div>
         </div>
@@ -490,6 +508,7 @@
     <div id="actions">
       <button type="button" id="fly" disabled>Fly</button>
       <button type="button" class="secondary" id="flySolo" hidden title="Fly the game alone, as it is, with its own wingman: the room becomes a room of one, nobody is told of it in the lobby and nobody can join">Fly Alone</button>
+      <button type="button" class="secondary" id="flySplit" hidden title="Two pilots at this computer, side by side, each at 640 x 400 (Wing Commander 1 and 2; Privateer, its open room or its crewed ship: the right pilot in the turret): the left pilot on the keyboard's left half (W A S D steer, Q E roll, Space guns, F missile, Tab afterburner, R V speed), the right pilot on the mouse (it steers, left button guns, right button missile, the wheel the next gun or missile, the middle button the next target) and the keys under the other hand (I K speed, J L roll, H afterburner, Enter missile). The mission this room has picked; just the two of you, no lobby server. The right pilot's game runs on another core of this computer (it comes through another site's page)">Split screen</button>
       <button type="button" class="secondary" id="fullscreen" hidden>Full screen</button>
       <label class="check" id="cinemaLabel" title="Cinema: the picture as large as this window allows, without full screen (the window's width, or its height when the window is too short). Kept in this browser"><input type="checkbox" id="cinema"> Cinema</label>
       <span id="status">Load the game files and join a room first.</span>
@@ -501,6 +520,7 @@
         <div id="touch" hidden>
           <div class="touch-tools">
             <button type="button" class="secondary" id="touchEsc" title="The game's Esc">Esc</button>
+            <button type="button" class="secondary" id="touchInvert" title="Flip the steering pad's up and down (remembered in this browser)" aria-pressed="false" hidden>Invert</button>
             <button type="button" class="secondary" id="touchKeys" title="Open your keyboard to type to the game">Keys</button>
           </div>
           <div class="touch-deck">
@@ -511,6 +531,8 @@
             </div>
             <div class="touch-actions">
               <div id="touchFlight" class="touch-flight" hidden>
+                <button type="button" class="secondary" id="touchRollLeft" data-game-only hidden>Roll left</button>
+                <button type="button" class="secondary" id="touchRollRight" data-game-only hidden>Roll right</button>
                 <button type="button" class="secondary" id="touchAuto" title="Autopilot (A)">Auto</button>
                 <button type="button" class="secondary" id="touchTgt" title="Next target (T)">Target</button>
                 <button type="button" class="secondary" id="touchMissile" title="Fire a missile (Enter)">Missile</button>
@@ -552,7 +574,7 @@
       <span id="saveStatus"></span>
     </div>
     <ul id="saveList" hidden></ul>
-    <p class="hint">Saving in a bunk writes the game's save file, which holds all eight bunks. This browser keeps a copy of it and puts it back the next time you play here; the download is your own backup (several save games come as one zip file, and each is listed above, newest first), and can be restored in another browser: pick the zip, or any of its files.</p>
+    <p class="hint" id="saveHint">Saving in a bunk writes the game's save file, which holds all eight bunks. This browser keeps a copy of it and puts it back the next time you play here; the download is your own backup (several save games come as one zip file, and each is listed above, newest first), and can be restored in another browser: pick the zip, or any of its files.</p>
   </section>
 </main>
 <script type="module" src="wc.js"></script>

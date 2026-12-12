@@ -7,8 +7,10 @@
 export const PAGE_BUILD = { id: "dev", at: 0 };
 
 // The site within the origin this page is (/dosbox/, /terrain/: the terrain branch's playtest copy is another game
-// for now, on the same lobby).
-export const PAGE_SITE = typeof location !== "undefined" ? location.pathname.replace(/[^/]*$/, "") : "/";   // (no location: node's tests)
+// for now, on the same lobby): its base's folder, the one-game pages' (/raptor/ and the like, whose <base> is
+// /dosbox/: scripts/make-quick-pages.py) /dosbox/'s, since they are its build.
+export const PAGE_SITE = typeof document !== "undefined" ? new URL(".", document.baseURI).pathname
+  : typeof location !== "undefined" ? location.pathname.replace(/[^/]*$/, "") : "/";   // (no location: node's tests)
 
 // What a hello says of its page: put into the lobby's and the room's hellos.
 // (wc1-re's page: its game is wc1-re's port, which flies the hooks' protocol with dosbox3d's pages and the native

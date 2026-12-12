@@ -191,6 +191,9 @@ export function stepped(v, steps, reach, edge, top) {
 //   fireByMouse(): the guns are the mouse's left button in flight
 //   stickKeys(): a game flown by its arrow keys, { left, right, up, down } (KEY names) and `at`, the share of the
 //              stick's travel that presses them: the stick presses them in flight and the D-pad everywhere (null: none)
+//              (the stick only when the pad is not on the game port, the D-pad always), `roll` true when the roll
+//              axis still presses host.rollKeys() (Terminal Velocity's Home and PgUp; Raptor has none)
+//   inFlight(M): whether the game is in flight, for a game the emulator's Wing Commander hook does not see
 //   builtIn(): whether the game reads a joystick itself (pads are offered
 //              "built in" too)
 //   builtInHint(): what a built-in pad does in this game, when not Wing Commander's (null: WC's)
@@ -203,7 +206,9 @@ export function initControls(host) {
   const $ = (id) => document.getElementById(id);
   let cfg = loadConfig();
   let choice = null;            // padKey of this window's controller, NONE, or null (nothing chosen yet)
-  try { choice = sessionStorage.getItem(CHOICE_KEY); } catch (e) { /* per page load then */ }
+  // (host.storageSuffix: the split screen's two games share their tab's sessionStorage, each its own choice)
+  const choiceKey = CHOICE_KEY + (host.storageSuffix || "");
+  try { choice = sessionStorage.getItem(choiceKey); } catch (e) { /* per page load then */ }
   let capture = null;           // { kind: "button" | "axis", id, axes: [...], down: Set } while remapping
   let listed = "";              // the controllers the picker currently shows
   const held = new Map();       // action id -> true while its keys are down
@@ -241,7 +246,7 @@ export function initControls(host) {
     if (choice && choice !== NONE && channel && padOf(choice) !== padOf(key)) channel.postMessage({ t: "release", key: padOf(choice) });
     releaseAll();
     choice = key;
-    try { if (key) sessionStorage.setItem(CHOICE_KEY, key); else sessionStorage.removeItem(CHOICE_KEY); } catch (e) { /* fine */ }
+    try { if (key) sessionStorage.setItem(choiceKey, key); else sessionStorage.removeItem(choiceKey); } catch (e) { /* fine */ }
     capture = null;
     lastClaim = 0;
     listed = "";
@@ -432,7 +437,8 @@ export function initControls(host) {
   }
 
   function drive(pad, M, now) {
-    const flying = M._wc_web_in_flight() !== 0;
+    // (a game whose flight the emulator's Wing Commander hook does not see says so: host.inFlight, Terminal Velocity's)
+    const flying = host.inFlight ? !!host.inFlight(M) : M._wc_web_in_flight() !== 0;
     const port = onPort() && !!M._wc_web_joy;
     const yaw = axisValue(pad, "yaw");
     // Pitch: positive raises the nose.  The game turns towards its pointer,
@@ -441,7 +447,9 @@ export function initControls(host) {
     const pitchOf = (id) => { const b = cfg.axes[id]; const v = shaped(pad.axes[b.axis] || 0); return b.invert ? v : -v; };
     const pitch = clamp(pitchOf("pitch") + pitchOf("pitch2"), -1, 1);
     const roll = axisValue(pad, "roll");
-    const sk = !port && host.stickKeys ? host.stickKeys() : null;
+    // (the arrows of a game flown by them: the stick's only off the game port, the D-pad's also on it)
+    const skAll = host.stickKeys ? host.stickKeys() : null;
+    const sk = port ? null : skAll;
     let x, y, refresh;
     if (port) {
       // The game port's stick, -1..1: right, and back (towards the pilot),
@@ -494,16 +502,16 @@ export function initControls(host) {
     // A game flown by its arrow keys (host.stickKeys: Raptor): in flight the stick holds them down past `at` of its
     // travel (right and down the screen positive, as in the menus), the D-pad (the standard layout's 12-15) everywhere.
     const arrows = new Set();
-    if (sk) {
+    if (skAll) {
       const dpad = (i) => !!(pad.buttons[i] && pad.buttons[i].pressed);
-      const sx = flying ? axisValue(pad, "yaw") : 0;
-      const sy = flying ? clamp(shaped(pad.axes[cfg.axes.pitch.axis] || 0) + shaped(pad.axes[cfg.axes.pitch2.axis] || 0), -1, 1) : 0;
-      if (sx < -sk.at || dpad(14)) arrows.add(sk.left); else if (sx > sk.at || dpad(15)) arrows.add(sk.right);
-      if (sy < -sk.at || dpad(12)) arrows.add(sk.up); else if (sy > sk.at || dpad(13)) arrows.add(sk.down);
+      const sx = flying && sk ? axisValue(pad, "yaw") : 0;
+      const sy = flying && sk ? clamp(shaped(pad.axes[cfg.axes.pitch.axis] || 0) + shaped(pad.axes[cfg.axes.pitch2.axis] || 0), -1, 1) : 0;
+      if (sx < -skAll.at || dpad(14)) arrows.add(skAll.left); else if (sx > skAll.at || dpad(15)) arrows.add(skAll.right);
+      if (sy < -skAll.at || dpad(12)) arrows.add(skAll.up); else if (sy > skAll.at || dpad(13)) arrows.add(skAll.down);
     }
     for (const k of Array.from(stickHeld)) if (!arrows.has(k)) { sendKeys(M, [k], false); stickHeld.delete(k); }
     for (const k of arrows) if (!stickHeld.has(k)) { sendKeys(M, [k], true); stickHeld.add(k); }
-    const wantRoll = flying && !sk && Math.abs(roll) > 0.5 ? (roll < 0 ? "left" : "right") : null;
+    const wantRoll = flying && (!skAll || skAll.roll) && Math.abs(roll) > 0.5 ? (roll < 0 ? "left" : "right") : null;
     if (wantRoll !== rollHeld) {
       if (rollHeld) sendKeys(M, [rollKeysOf(host)[rollHeld]], false);
       if (wantRoll) sendKeys(M, [rollKeysOf(host)[wantRoll]], true);
@@ -539,9 +547,13 @@ export function initControls(host) {
   function tick() {
     const now = performance.now();
     const list = pads();
-    // Nothing chosen in this window yet: the first controller that presses a
-    // button while the window has the focus becomes its controller.
-    if (choice === null && document.hasFocus()) {
+    // The page says which controller is this window's (the split screen's two games: the first pad the left
+    // pilot's, the second the right's -- host.autoPad), or nothing chosen in this window yet: the first controller
+    // that presses a button while the window has the focus becomes its controller.
+    const wanted = host.autoPad ? host.autoPad(list) : undefined;
+    if (wanted !== undefined) {
+      if (wanted !== choice) choose(wanted, "the split screen's");
+    } else if (choice === null && document.hasFocus()) {
       const p = list.find((q) => !usedElsewhere(padKey(q)) && q.buttons.some((b) => b.pressed));
       if (p) choose(padKey(p), "picked up from its button press");
     }

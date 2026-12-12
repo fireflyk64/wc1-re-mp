@@ -14,6 +14,10 @@
 // lies in a drop.  GOG's "Wing Commander: 35th Anniversary Edition" installer holds both (Kilrathi_Saga/ and DOS/),
 // "Wing Commander - Legacy Edition" the DOS release.
 
+// (dosbox3d's install and cache keep the big games' files in the browser's own storage, lazyfile.js; this game's
+// never are, but the code that copes with them is dosbox3d's as it is)
+import { OpfsBytes, isOpfs, opfsRemove } from "./lazyfile.js";
+
 // Wing Commander's Vega campaign: series 1.. and mission 0.. within the
 // series (what the MIS / SERIES environment of the hooks takes).  The system
 // of each series and the number of missions were read off the game's own
@@ -207,11 +211,21 @@ export function installFiles(FS, root, files) {
     made.add(path);
   };
   mkdirp(root);
+  const lazy = [];
   for (const f of files) {
     const parent = dir(f.path);
     if (parent) mkdirp(root + "/" + parent);
-    FS.writeFile(root + "/" + f.path, f.data);
+    if (isOpfs(f.data)) {
+      // (a file kept in the browser's storage, read by the emulator as it asks: here only its name and size, for
+      // DOSBox's stat; web/lazyfile.js)
+      FS.writeFile(root + "/" + f.path, new Uint8Array(0));
+      FS.lookupPath(root + "/" + f.path).node.usedBytes = f.data.length;
+      lazy.push({ path: root + "/" + f.path, opfs: f.data.opfs, size: f.data.length });
+    } else {
+      FS.writeFile(root + "/" + f.path, f.data);
+    }
   }
+  return lazy;
 }
 
 // -- IndexedDB cache ---------------------------------------------------------
@@ -258,7 +272,9 @@ export async function saveGame(record) {
     const files = [], parts = [];
     for (const f of record.files) {
       const size = f.data.byteLength;
-      if (size >= PART_FROM || inline + size > INLINE_BUDGET) {
+      if (isOpfs(f.data)) {
+        files.push({ path: f.path, opfs: f.data.opfs, size });     // (in the browser's file storage already)
+      } else if (size >= PART_FROM || inline + size > INLINE_BUDGET) {
         let n = 0;
         for (let at = 0; at < size; at += PART_SIZE, n++) parts.push({ id: partKey(record.id, f.path, n), data: f.data.slice(at, Math.min(size, at + PART_SIZE)) });
         files.push({ path: f.path, parts: n, size });
@@ -281,11 +297,12 @@ export async function loadGames() {
     const db = await openDb();
     const all = (await tx(db, "readonly", (s) => s.getAll())) || [];
     for (const g of all) {
+      g.files = g.files.map((f) => (f.opfs ? { path: f.path, data: new OpfsBytes(f.opfs, f.size) } : f));
       if (!g.files.some((f) => f.parts)) continue;
       const parts = (await tx(db, "readonly", (s) => s.getAll(partRange(g.id)), ["parts"])) || [];
       const byId = new Map(parts.map((p) => [p.id, p.data]));
       g.files = g.files.map((f) => {
-        if (!f.parts) return f;
+        if (!f.parts || isOpfs(f.data)) return f;
         const data = new Uint8Array(f.size);
         let at = 0;
         for (let n = 0; n < f.parts; n++) {
@@ -303,6 +320,9 @@ export async function loadGames() {
 export async function forgetGame(id) {
   try {
     const db = await openDb();
+    // (its files in the browser's file storage go with it)
+    const g = await tx(db, "readonly", (s) => s.get(id));
+    for (const f of (g && g.files) || []) if (f.opfs) await opfsRemove(f.opfs);
     await tx(db, "readwrite", (games, parts) => { parts.delete(partRange(id)); games.delete(id); }, ["games", "parts"]);
     db.close();
   } catch (e) { /* ignore */ }

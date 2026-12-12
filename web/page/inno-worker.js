@@ -13,8 +13,15 @@
 // file of 8 MB and more outside it and outside the installer's furniture: its
 // CD image may lie beside the game's folder or above it (the page finds it by
 // what is in it, wherever it is).
+//
+// An installer in several files (GOG's: setup_....exe and setup_....-1.bin beside it) comes as `blobs`, each mounted
+// under its own name, as innoextract looks for the slices by name.  And a file the page names in `stream` (Wing
+// Commander III's DATA.DAT: 1.86 GB) never reaches memory: it is written, as innoextract unpacks it, into the
+// browser's own file storage (OPFS, a synchronous access handle: workers only), and comes back as its name there.
 import createInnoextract from "./innoextract.js";
 import { gameRoot, keepPath } from "./gamefiles.js";
+
+const OPFS_DIR = "wc-big";
 
 // The installer as a file of innoextract's file system, read from the Blob in windows of 4 MB.
 function mountBlob(FS, path, blob) {
@@ -67,17 +74,45 @@ function gameDirs(paths, detect) {
   return dos.length ? dos : dirs;
 }
 
+// The files to stream (their paths under /out, upper case) to OPFS: each open for writing has its writes sent to the
+// file's synchronous handle instead of memory (the node's size kept, for seeks from the end).
+function streamWrites(FS, targets) {
+  const open = FS.open;
+  FS.open = function (path, flags, mode) {
+    const stream = open.apply(this, arguments);
+    const p = (typeof path === "string" ? path : stream.path || "").toUpperCase();
+    const t = targets.get(p);
+    const writing = typeof flags === "number" ? (flags & 3) !== 0 : /[wa+]/.test(String(flags));
+    if (t && writing) {
+      stream.stream_ops = Object.assign({}, stream.stream_ops, {
+        write(st, buffer, offset, length, position) {
+          t.handle.write(buffer.subarray(offset, offset + length), { at: position });
+          t.size = Math.max(t.size, position + length);
+          st.node.usedBytes = t.size;
+          return length;
+        },
+      });
+    }
+    return stream;
+  };
+}
+
 self.onmessage = async (ev) => {
-  const { type, blob, detect = [], discs = [] } = ev.data;
+  const { type, detect = [], discs = [], stream = [], streams = [] } = ev.data;
   if (type !== "extract") return;
+  const blobs = ev.data.blobs || [{ name: "setup.exe", blob: ev.data.blob }];
+  const blob = blobs[0].blob;
+  const safe = (n) => n.replace(/[\\/:*?"<>|]/g, "_");
+  const main = "/in/" + safe(blobs[0].name);
   const log = (line) => self.postMessage({ type: "log", line });
   try {
     // (a run of innoextract: a module of its own each time, as a program is run once)
-    const run = async (args, print) => {
+    const run = async (args, print, setup) => {
       const Module = await createInnoextract({ print, printErr: log, locateFile: (p) => new URL(p, import.meta.url).href });
       Module.FS.mkdir("/in"); Module.FS.mkdir("/out");
-      mountBlob(Module.FS, "/in/setup.exe", blob);
-      const status = Module.callMain([...args, "/in/setup.exe"]);
+      for (const b of blobs) mountBlob(Module.FS, "/in/" + safe(b.name), b.blob);
+      if (setup) setup(Module.FS);
+      const status = Module.callMain([...args, main]);
       if (status) throw new Error(`innoextract exited with status ${status}`);
       return Module.FS;
     };
@@ -85,7 +120,7 @@ self.onmessage = async (ev) => {
     // installer's own temp files; the language filter keeps one copy of
     // files that exist per language.
     const common = ["--quiet", "--gog", "--exclude-temp", "--language", "en-US"];
-    log(`running innoextract on ${(blob.size / 1048576).toFixed(1)} MB`);
+    log(`running innoextract on ${(blobs.reduce((n, b) => n + b.blob.size, 0) / 1048576).toFixed(1)} MB${blobs.length > 1 ? ` (${blobs.length} files)` : ""}`);
     const paths = [], sizes = new Map();
     const UNITS = { B: 1, KiB: 1024, MiB: 1048576, GiB: 1073741824 };
     // (the listing without --quiet, which leaves the sizes out: its file lines only, " - "game.gog" [en-US] (85.3 MiB)",
@@ -100,25 +135,28 @@ self.onmessage = async (ev) => {
       }
     });
     // (wc1-re's page: the game's data, by gamefiles.js's rule: the Kilrathi Saga's GAMEDAT and STREAMS, or the DOS
-    // release's GAMEDAT, without the videos the port does not play)
+    // release's GAMEDAT, without the videos the port does not play; nothing goes to the browser's own storage)
     const root = gameRoot(paths);
     const prefix = root ? root + "/" : "";
     const take = root === null ? [] : paths.filter((p) => p.toUpperCase().startsWith(prefix.toUpperCase()) && keepPath(p.slice(prefix.length)));
     if (take.length) log(`${paths.length} files in the installer: unpacking ${take.length} of ${root || "its top"}`);
     const FS = await run(["--extract", ...common, ...take.flatMap((p) => ["--include", "/" + p]), "--output-dir", "/out"], log);
+    const streamed = new Map();
     const files = [];
     const walk = (dirPath, rel) => {
       for (const name of FS.readdir(dirPath)) {
         if (name === "." || name === "..") continue;
         const full = dirPath + "/" + name;
         const st = FS.stat(full);
-        if (FS.isDir(st.mode)) walk(full, rel ? rel + "/" + name : name);
-        else files.push({ path: rel ? rel + "/" + name : name, data: FS.readFile(full).buffer });
+        const path = rel ? rel + "/" + name : name;
+        if (FS.isDir(st.mode)) walk(full, path);
+        else if (streamed.has(path.toUpperCase())) { const t = streamed.get(path.toUpperCase()); files.push({ path, opfs: t.opfs, size: t.size }); }
+        else files.push({ path, data: FS.readFile(full).buffer });
       }
     };
     walk("/out", "");
     log(`extracted ${files.length} files`);
-    self.postMessage({ type: "done", files }, files.map((f) => f.data));
+    self.postMessage({ type: "done", files }, files.filter((f) => f.data).map((f) => f.data));
   } catch (e) {
     self.postMessage({ type: "error", message: e && e.message ? e.message : String(e) });
   }

@@ -11,12 +11,15 @@
 // instead of joining the room a second time.  Lobby chat and presence
 // travel as reliable messages tagged with a 4-byte prefix that the game
 // protocol never produces, so the transport filters them out.
+import { attachLazy, opfsFile, opfsAvailable } from "./lazyfile.js";
 import { P2PGame } from "./p2p-client.js";
 import { initControls, KEY, stepped } from "./gamepad.js";
 import { initTouch } from "./touch.js";
 import { initVoice } from "./voice.js";
 import { readZip, extractInstaller, looksLikeInstaller, identifyGame, installFiles, expandSplitZips, expandInnerZips, expandCdImages, ISO_LAYOUTS,
          saveGame, loadGames, forgetGame, totalSize, gameById, gameByTag, programsIn, knownBuild, legacyOf, legacyAdvice, GAMES } from "./gamefiles.js";
+import { DEFAULT_GAME, LOBBY, TITLE } from "./site.js";
+import * as SITE from "./site.js";
 import { newRoomCode, normalizeCode, roomTag, GAME_TAGS, MAX_CHARS, CALLSIGNS, pickCallsign, givesWay, sameName } from "./chatfilter.js";
 import { initHall, OTHER_SERVER, serverDown } from "./hall.js";
 import { buildFields, compareBuild, RELOAD_HOW } from "./build.js";
@@ -32,6 +35,61 @@ const DATA_URL = "game.zip";   // (wc1-re's page: a zip of the game's folder, sh
 const GAME_ROOT = "/game";
 const LOBBY_MAGIC = [0x57, 0x43, 0x4c, 0x01]; // "WCL" + version; never a valid protobuf start
 const query = new URLSearchParams(location.search);
+// The site's one-game pages (/raptor, /tv, /vega: scripts/make-quick-pages.py, docs/quickplay.md) are this page with
+// its body's data-quick naming their game and a panel of their own over it: "" here, on /dosbox/, where none of what
+// that drives (the section "the one-game page" at the end) does anything.
+const QUICK = document.body.dataset.quick || "";
+// Split screen (/tv?split; the user, 2026-12-08: two games side by side, one a pilot, "one requirement is that it works
+// on a completely isolated computer static file serving only ... no webrtc", "in non-offline mode they should talk
+// through pqrstuvw.xyz as usual").  A page in one of the split view's two frames (openSplitView): its pilot (1 the
+// left, 2 the right), its room (online: the lobby server's, as Play's; local: the two frames alone, over a
+// MessageChannel the parent hands them -- localGame), the right pilot's controls (mouse, or keys and a controller).
+// Wing Commander 1 and 2 too (/dosbox?split; the user, 2026-12-10: "side by side split screen wing commander 1 and 2
+// using similar techniques as terminal velocity ... 2 640x400 windows side by side ... one to use mouse and the other
+// keyboard"): the frames are /dosbox/ pages with ?splitgame= naming the game (WC1's or WC2's, a Secret Missions or a
+// Special Operations too), offline only (a room has two seats: the two pilots take them).
+// (and Privateer's, its crew's programs and its open rooms': the user, 2026-12-10, "Can we do that too")
+const splitWcGame = (id) => { const g = gameById(id || ""); return !!g && g.multiplayer && ["wc1", "wc2", "priv"].includes(g.partOf || g.id); };
+const splitKind = (id) => { const g = gameById(id || ""); return g && (g.partOf || g.id) === "priv" ? "priv" : "wc"; };
+const SPLIT_GAME = QUICK === "tv" ? "tv" : !QUICK && splitWcGame(query.get("splitgame")) ? query.get("splitgame") : "";
+const SPLIT_PILOT = SPLIT_GAME ? Number(query.get("splitpilot")) || 0 : 0;
+const SPLIT_WC = SPLIT_PILOT > 0 && SPLIT_GAME !== "tv";
+const SPLIT_LOCAL = SPLIT_PILOT > 0 && query.get("splitnet") === "local";
+const SPLIT_P2 = query.get("p2") === "keys" ? "keys" : "mouse";
+const SPLIT_CODE = SPLIT_WC ? "WC-SPLIT" : "TV-SPLIT";
+// (the right pilot on the mouse: a cursor it flies towards -- the game's own joystick on the game port, the cursor's
+// place the stick's: splitCursor; Wing Commander's right pilot flies by the game's own mouse: splitWcMouse)
+const SPLIT_CURSOR = SPLIT_PILOT === 2 && SPLIT_P2 === "mouse" && !SPLIT_WC;
+// (the two frames share their tab's sessionStorage: each its own room token, its own controller)
+// (each split game's emulated CPU: two of them on the page's one thread, which runs some 64,000 in all; at Low detail
+// a crowded fight wants ~35,000 for 60 frames a second, ordinary flight under half that)
+const SPLIT_CYCLES = 30000;
+const SPLIT_TAG = SPLIT_PILOT ? "#" + SPLIT_PILOT : "";
+// (a split screen's frame and its parent talk by messages only -- the keys, the room, the game's files, the saved games
+// -- since the right pilot's frame may be of another site (SPLIT_SITE): the browser runs a frame of another site in a
+// process of its own, on a core of its own, where two frames of one site share one thread (measured 2026-12-10: a
+// busy loop in each of two frames of one site ran at 157,000 turns a millisecond, with one of them of another site at
+// 263,000 and 407,000; Privateer split in one tab flew at 36% of real time, alone at 100%).  The parent's origin is
+// in the frame's address: the frame takes messages from it alone.)
+const SPLIT_PARENT = (() => { try { return SPLIT_PILOT ? new URL(query.get("splitparent") || location.origin).origin : ""; } catch (e) { return location.origin; } })();
+const SPLIT_REMOTE = SPLIT_PILOT > 0 && SPLIT_PARENT !== location.origin;
+const toParent = (m) => { try { window.parent.postMessage(m, SPLIT_PARENT); } catch (e) { /* the parent gone */ } };
+// (the site the right pilot's frame comes from: the same page there, the same build -- web/site.js's SPLIT_SITE for the
+// games of its SPLIT_SITE_GAMES, or a link's ?splitsite= for every game, "self" none; none: this page)
+const SPLIT_SITE_ASKED = query.get("splitsite") || "";
+const SPLIT_SITE = (() => { const v = SPLIT_SITE_ASKED === "self" ? "" : SPLIT_SITE_ASKED || SITE.SPLIT_SITE || ""; try { const u = new URL(v); return /^https?:$/.test(u.protocol) ? u.href : ""; } catch (e) { return ""; } })();
+const splitSiteFor = (game) => !!SPLIT_SITE && (!!SPLIT_SITE_ASKED || (Array.isArray(SITE.SPLIT_SITE_GAMES) && SITE.SPLIT_SITE_GAMES.includes(game)));
+// (Wing Commander's Split screen button: only with ?split in the address, never on a phone or a tablet -- one screen,
+// no keyboard -- and not in a split screen's own frames)
+const WC_SPLIT_OFFERED = !QUICK && !SPLIT_PILOT && query.has("split");
+if (SPLIT_PILOT) document.body.classList.add("splitpilot");
+if (SPLIT_WC) document.body.classList.add("splitwc");
+// (the one-game page /tv's Low detail box, kept in this browser: Shadows 486 and Debris Off, at the launch (VOX.INI,
+// WCTVLOW) and in flight (wc_web_tv_low_detail); the reinforcing game on it adds fewer craft -- the user, 2026-12-07)
+const TV_LOW_KEY = "wcTvLowDetail";
+const TV_P2_KEY = "wcTvSplitP2";    // (the split screen's right pilot: mouse or keys, kept in this browser)
+const tvLowDetail = () => { try { return QUICK === "tv" && localStorage.getItem(TV_LOW_KEY) === "1"; } catch (e) { return false; } };
+let quickReady = false;      // (its section below has run: what it draws on is all there)
 // RetroVega, the registry's built-in game, is in every page's "Game" menu and
 // the game of a page with no other (the user, 2026-11-03: "make the default
 // site include the retrovega flag by default and default to that system if
@@ -85,7 +143,7 @@ let logPending = [];
 let logTimer = 0;
 let logChars = 0;
 function log(line) {
-  console.log(line);
+  console.log(SPLIT_PILOT ? `[P${SPLIT_PILOT}] ${line}` : line);     // (a split screen's two games: which one said it)
   logPending.push(line);
   if (!logTimer) logTimer = setTimeout(logFlush, 250);
   noticeGameEnd(String(line));
@@ -146,7 +204,7 @@ var briefingAsked = null;   // (var: a log line can come before this file has ru
 function noticeWaiting(line) {
   let m;
   if (/^wcnet: (wrong password|no password from)/.test(line)) {
-    // (net/transport.c: a game of the room's has another password than ours, or one and ours none)
+    // (src/cpu/wcnet_transport.cpp take_auth: a game of the room's has another password than ours, or one and ours none)
     setTimeout(() => {
       // (a host's game closes the link of a guest with another password, or none, and flies on with the others: nothing
       // of this page's to change; a guest's is the one turned away)
@@ -154,6 +212,13 @@ function noticeWaiting(line) {
         : "A game in this room has another password than this one's: the pilots must tick Private and type the same password (or none) before flying. Reload the page to fly again.";
       chatLine(text, "sys"); status(text);
     }, 0);
+    return;
+  }
+  if ((m = /^wcnet: WC3 note: (.*)$/.exec(line))) {
+    // (Wing Commander III's and IV's notes -- the other pilots' doings, the room's -- in the room's chat; over the game
+    // only the pilots' chat and what holds the player up, the user's rule: src/cpu/wcnet_wc3_session.cpp notice)
+    const text = m[1];
+    setTimeout(() => chatLine(esc(text), "sys"), 0);
     return;
   }
   if ((m = /^wcnet: waiting on the other player, (.*), at the briefing$/.exec(line))) {
@@ -199,6 +264,10 @@ function noticeGameEnd(line) {
 }
 function emulatorFailed(what) {
   if (!emulatorStarted) return;
+  // (the browser refusing the pointer lock -- asked again just after the player let it go -- stops nothing: the user,
+  // 2026-11-30, "the emulator stopped: Pointer lock cannot be acquired immediately after the user has exited the lock."
+  // over a game flying on)
+  if (/pointer lock/i.test(String(what))) { log(`the pointer was not locked: ${String(what).split("\n")[0].slice(0, 120)}`); return; }
   log(`the emulator stopped: ${what}`);
   status(`The emulator stopped (${String(what).split("\n")[0].slice(0, 120)}). Reload the page to fly again; "Copy log" under the picture has the details for a report.`);
   flightOver();
@@ -215,7 +284,10 @@ $("copyLog").addEventListener("click", async () => {
 // The line under the drop zone: progress and trouble.  A game that is simply
 // ready says nothing there (the "Game" menu shows it); data-state tells the
 // page tests what the text no longer does: "busy", "ready" or "error".
-function sourceStatus(text, state) { const el = $("sourceStatus"); el.textContent = text; el.removeAttribute("title"); if (state) el.dataset.state = state; }
+function sourceStatus(text, state) {
+  const el = $("sourceStatus"); el.textContent = text; el.removeAttribute("title"); if (state) el.dataset.state = state;
+  if (QUICK) { const q = $("qSource"); q.textContent = state === "ready" ? "" : text; q.dataset.state = state || ""; }
+}
 // ... with the advice for a Wing Commander that is not the release the hooks know (gamefiles.js, LEGACY): which
 // one to download instead, and its store page.
 function sourceAdvice(text, state, which) {
@@ -260,6 +332,19 @@ function giveCallsign(taken) {
 if (given) $("callsign").placeholder = given.name; else giveCallsign([]);
 if (query.get("relay")) $("relay").checked = true;
 if (query.get("verbose")) $("verbose").checked = true;
+// ?env.NAME=value and ?cmd= set the emulator's own environment and the DOS command it runs: a test rig's, or a
+// tinkerer's.  A link somebody else made can carry them too (another lobby or host, a script of keys, any DOS command
+// on the game's files kept here), so a person is asked, once a visit, before they count; a rig's browser (webdriver)
+// and a page served from this computer are not.
+let linkOptions = null;
+function linkOptionsAllowed() {
+  if (linkOptions !== null) return linkOptions;
+  const asked = [...query].filter(([k]) => k.startsWith("env.") || k === "cmd");
+  if (!asked.length) return (linkOptions = false);
+  const own = navigator.webdriver || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  linkOptions = own || confirm(`This page's address sets options of the emulator itself:\n\n${asked.map(([k, v]) => `${k}=${v}`).join("\n").slice(0, 600)}\n\nOnly a link you made yourself, or one you trust, should. OK uses them; Cancel flies without them.`);
+  return linkOptions;
+}
 // A link to a room (?room=CODE) whose room this page has not tried to join
 // yet: joinLinked, at the end of this file, says when it does.
 let linked = !!query.get("room");
@@ -388,14 +473,18 @@ function switchTo(holder, id) {
 // with (2026-11-17) until the user's 2026-11-19 ruling (a visit starts with Wing Commander or RetroVega: the page's
 // start, below); still kept.  A room joined or a link's game is not a pick.
 const PICK_KEY = "wc:game";
-const rememberPick = (id) => { try { localStorage.setItem(PICK_KEY, id); } catch (e) { /* not kept */ } };
+// (a crew's program -- Privateer's one ship, crewed -- is never kept as the pick to come back to: the user, 2026-11-30, of
+// the host's crew choice kept by the browser: "the option seems sticky somehow and the player who selected it caused
+// all the guests to start with that option")
+const keepsPick = (id) => !(gameById(id) || {}).crew;
+const rememberPick = (id) => { if (!keepsPick(id)) return; try { localStorage.setItem(PICK_KEY, id); } catch (e) { /* not kept */ } };
 // ?game=: a game's id, tag or everyday name (the user, 2026-11-15: "if they pass in a game=tv or game=tf or
 // game=raptor or game=rv flag it defaults to those games"): "tf" is TIE Fighter, the CD's when this browser has it,
 // else the 1994 demo.
 function gameParam(v) {
   const k = String(v || "").trim().toLowerCase();
   if (!k) return null;
-  const named = { raptor: "rap", retrovega: "rv", tie: "tf", tfd: "tiedemo", tiefighter: "tf", xw: "xwing", "x-wing": "xwing", privateer: "priv", terminalvelocity: "tv" };
+  const named = { raptor: "rap", doom1: "doom", wolf3d: "wolf", wolfenstein: "wolf", retrovega: "rv", tie: "tf", tfd: "tiedemo", tiefighter: "tf", xw: "xwing", "x-wing": "xwing", privateer: "priv", terminalvelocity: "tv" };
   let id = named[k] || k;
   if (!gameById(id)) { const byTag = GAMES.find((g) => g.tag.toLowerCase() === k); id = byTag ? byTag.id : null; }
   if (id === "tf" && !holderOf("tf")) id = "tiedemo";
@@ -405,11 +494,12 @@ function gameParam(v) {
 // user, 2026-11-17: "if you go in with ?tf=1 or ?tv=1 or ?rv=1 or ?wc1=1 it forces those but otherwise it's entirely
 // dropdown driven").  A room's link names its own game.
 function askedGame() {
+  if (QUICK) return QUICK;          // (a one-game page's, whatever its link)
   if (query.get("room")) return null;
   const named = gameParam(query.get("game"));
   if (named) return named;
   for (const [k, v] of query) if (k !== "game" && (v === "1" || v === "")) { const id = gameParam(k); if (id) return id; }
-  return null;
+  return gameParam(DEFAULT_GAME);   // (the site's own start, web/site.js: none on ours)
 }
 // The "Game" menu, the one place a game is picked (the user, 2026-11-17: "it now gets really confusing to figure out
 // which game you've selected"; "the idea of installing demos can be abstracted away"): every program of every game
@@ -475,6 +565,7 @@ function renderPrograms() {
 // The public lobby is for a pilot with a game to fly: the page connects to
 // it only while one is loaded that the hooks know.
 const lobbyReady = () => !!(source && source.known);
+let lazyStats = null;    // (the big files' reads from the browser's storage: web/lazyfile.js)
 $("program").addEventListener("change", () => {
   if (running) return;
   const id = $("program").value;
@@ -483,7 +574,7 @@ $("program").addEventListener("change", () => {
   // (a free game this browser has not got: fetched; the menu back as it was if that fails)
   if (!holder) { const d = demoOf(id); if (d) void getGame(d).then((ok) => { if (!ok) renderPrograms(); }); else renderPrograms(); return; }
   const g = gameById(id);
-  if (g) { try { localStorage.setItem(PROGRAM_KEY(g.partOf || g.id), id); } catch (e) { /* not kept */ } }
+  if (g && keepsPick(id)) { try { localStorage.setItem(PROGRAM_KEY(g.partOf || g.id), id); } catch (e) { /* not kept */ } }
   switchTo(holder, id);  // (a program of another game this browser holds, or the page's own)
 });
 // The loaded game's tag for a room code ("WC1"), or "" (none, or a program
@@ -502,6 +593,12 @@ async function useFiles(files, label, { persist = true } = {}) {
   }
   if (id.game && id.gathered && id.gathered.length) {
     log(`${id.game.title}: ${id.gathered.length} of its files found elsewhere in ${label} and put with the program: ${id.gathered.slice(0, 12).join(", ")}${id.gathered.length > 12 ? ", ..." : ""}`);
+  }
+  // (a one-game page takes its own game's files only: the rest are /dosbox/'s)
+  if (QUICK && (!id.game || ((gameById(id.game.id) || {}).partOf || id.game.id) !== QUICK)) {
+    const g = gameById(QUICK);
+    sourceAdvice(`${label}: ${id.game ? id.game.title : "no game this page knows"}. This page plays ${g.short || g.title} only: the other games are on the page "More DOS games here" links.`, "error");
+    return;
   }
   if (!id.game) {
     $("pickerLabel").hidden = false;
@@ -546,7 +643,23 @@ async function isCdImage(file) {
   return false;
 }
 
-async function handleFile(file) {
+// Several files chosen or dropped together: a GOG installer in pieces (setup_....exe and its setup_....-1.bin, -2.bin
+// beside it: Wing Commander III's is 0.8 MB and 1.8 GB) is unpacked as one; anything else, the first file as before.
+async function handleFiles(list) {
+  const files = Array.from(list || []).filter(Boolean);
+  if (files.length <= 1) return handleFile(files[0]);
+  const bins = files.filter((f) => /-\d+\.bin$/i.test(f.name));
+  const exe = files.find((f) => /\.exe$/i.test(f.name));
+  if (!exe || !bins.length) return handleFile(files[0]);
+  const stem = exe.name.replace(/\.exe$/i, "").toLowerCase();
+  const slices = bins.filter((b) => b.name.toLowerCase().startsWith(stem + "-"))
+    .sort((a, b) => Number(/-(\d+)\.bin$/i.exec(a.name)[1]) - Number(/-(\d+)\.bin$/i.exec(b.name)[1]));
+  if (!slices.length) return handleFile(exe);
+  return handleFile(exe, slices);
+}
+
+async function handleFile(file, slices = []) {
+  if (!file) return;
   try {
     sourceButtons(false);
     sourceStatus(`Reading ${file.name} (${mb(file.size)})…`, "busy");
@@ -557,8 +670,20 @@ async function handleFile(file) {
       files = await readZip(new Uint8Array(await file.arrayBuffer()));
       log(`read ${files.length} files from ${file.name}`);
     } else if (looksLikeInstaller(head)) {
-      sourceStatus(`Unpacking the installer ${file.name} in your browser… (innoextract)`);
-      files = await extractInstaller(file, log);
+      const total = [file, ...slices].reduce((n, f) => n + f.size, 0);
+      sourceStatus(`Unpacking the installer ${file.name}${slices.length ? ` and ${slices.map((f) => f.name).join(", ")}` : ""} in your browser… (innoextract, ${mb(total)}${total > 512 * 1048576 ? ": a few minutes" : ""})`);
+      if (total > 512 * 1048576 && navigator.storage && navigator.storage.persist) {
+        try { await navigator.storage.persist(); } catch (e) { /* asked */ }
+      }
+      try {
+        files = await extractInstaller(slices.length ? [file, ...slices] : file, log);
+      } catch (e) {
+        // (an installer in pieces given alone: its slices by name)
+        if (!slices.length && /\.bin|slice/i.test(String(e && e.message))) {
+          throw new Error(`${e.message}. This installer comes in pieces: choose (or drop) ${file.name} together with the .bin file(s) beside it (${file.name.replace(/\.exe$/i, "")}-1.bin)`);
+        }
+        throw e;
+      }
     } else if (await isCdImage(file)) {
       // (a CD's image by itself: X-Wing's .iso.  Its top's files are the game's: expandCdImages)
       files = [{ path: file.name.replace(/[^A-Za-z0-9._-]/g, "_"), data: new Uint8Array(await file.arrayBuffer()) }];
@@ -599,6 +724,23 @@ try { $("language").value = localStorage.getItem("wc1re:language") || ""; } catc
 $("language").addEventListener("change", () => {
   try { localStorage.setItem("wc1re:language", $("language").value); } catch (e) { /* not kept */ }
 });
+// A site with optional games (web/site.js; docs/optional-games.md) says so under "Free games": their archives as the
+// publishers released them (web/demos, put there by scripts/fetch-shareware.sh) and where the full game is sold.
+{
+  const notes = {
+    doom: 'DOOM, episode one (id Software\'s shareware 1.9, <a href="demos/doom19s.zip">doom19s.zip</a>): up to four marines, the game\'s own co-operative mode.',
+    wolf: 'Wolfenstein 3-D, episode one (id Software\'s shareware 1.4, published by Apogee, <a href="demos/1wolf14.zip">1wolf14.zip</a>): up to four. The <a href="https://www.gog.com/en/game/wolfenstein_3d" target="_blank" rel="noopener">full game</a> (GOG, all six episodes: drop its installer, <b>setup_wolfenstein_3d_1.4_&hellip;.exe</b>).',
+  };
+  const extra = GAMES.filter((g) => g.optional && notes[g.id]);
+  const box = $("demos");
+  if (extra.length && box) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.id = "extraGames";
+    p.innerHTML = "Also free here: " + extra.map((g) => notes[g.id]).join(" ");
+    box.appendChild(p);
+  }
+}
 const demoOf = (id) => DEMOS.find((d) => d.id === id) || null;
 // The game picked wherever this browser has it, else fetched (one fetch at a time for each): true once it is the
 // source.
@@ -673,6 +815,7 @@ async function initSources() {
   for (const ev of ["dragleave", "drop"]) drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); });
   // (files the pilot brings are a pick, as the menu's are)
   const brought = (f) => { if (f) void handleFile(f).then(() => { if (source) rememberPick(source.game.id); }); };
+  const broughtAll = (list) => { if (list && list.length) void handleFiles(list).then(() => { if (source) rememberPick(source.game.id); }); };
   // A file dragged over the page lights the box; dropped anywhere on the page (the box too) it is taken as the box
   // takes it -- a drop that missed the box would have the browser open the file in the page's place.  Not once the
   // game runs (the box's input is disabled then: the drop is only kept from the browser).
@@ -686,10 +829,10 @@ async function initSources() {
     if (!hasFiles(e)) return;
     e.preventDefault();
     dragEnd();
-    if (!$("gamefile").disabled) brought(e.dataTransfer.files && e.dataTransfer.files[0]);
+    if (!$("gamefile").disabled) broughtAll(e.dataTransfer.files);
   });
   $("gamefileButton").addEventListener("click", () => $("gamefile").click());
-  $("gamefile").addEventListener("change", (e) => { brought(e.target.files && e.target.files[0]); e.target.value = ""; });
+  $("gamefile").addEventListener("change", (e) => { broughtAll(e.target.files); e.target.value = ""; });
 
   $("useServer").addEventListener("click", async () => {
     try {
@@ -706,6 +849,8 @@ async function initSources() {
   // it.  On the site the server's question can take a second or more, and a zip dropped as the page opened was
   // replaced by the page's own game)
   if (source || fetching.size) return;
+  // (a split screen's frame of another site: its game comes from the page it is in -- splitSendGame)
+  if (SPLIT_REMOTE) return;
   // (A link to a room for one game picks that game among the saved copies.)
   // (Nothing saved and no server copy: the game built into the page, so
   // that everybody can fly, and meet in the lobby, with nothing to bring.)
@@ -743,7 +888,9 @@ const isArmada = () => source?.game.id === "armada" || source?.game.id === "arma
 // A room's seats at most: 3, or as many as the game's registry entry allows (`maxSeats`: Privateer's rooms of up to 32,
 // each pilot flying its own career: docs/privateer.md).
 const maxSeats = () => (gameInfo() && gameInfo().maxSeats) || 3;
-const PRIV_CREWS = ["own", "crew"];
+// Privateer's one ship, crewed (docs/privateer.md section 30): a program of its own (the registry's `crew`: privcrew,
+// privrfcrew), picked in the Game menu, its rooms' codes its own (PRC, RFC).  A guest's page follows the host's program.
+const privCrewRoom = () => !!(gameInfo() && gameInfo().crew);
 // Open rooms (the registry's `openRooms`: Privateer's; docs/privateer.md section 37, the user, 2026-11-27: "people to be
 // able to join a room code after it launches and leave ... later you can leave and come back--and it's all free play and
 // the room limit is very high.  This should be the default room limit (32) ... players can reduce it to 1 (single
@@ -751,18 +898,21 @@ const PRIV_CREWS = ["own", "crew"];
 // button ... Hopefully the ones that go time out eventually to leave room for others"): made as big as they go (the
 // Players box at its most, unless the pilot set it), anybody flies whenever they like, a seat whose pilot has been
 // silent OPEN_CLAIM_MS is taken by a newcomer to a full room, and a page leaving one gives its seat back at once.
-// A Privateer room of one ship, crewed (the host's Ships choice) is no open room: the host flies, the others board.
+// A Privateer room of one ship, crewed (its own program, no `openRooms`) is no open room: the host flies, the others board.
 const openRooms = () => !!(gameInfo() && gameInfo().openRooms);
-const comeAndGo = () => openRooms() && lobby.privCrew !== "crew";
+const comeAndGo = () => openRooms();
 const OPEN_CLAIM_MS = Number(query.get("claimms")) || 120000;     // (?claimms= for the tests alone: scripts/web-priv-sleep.mjs SCENARIO=reseat)
 let seatsSet = false;       // (the pilot set the Players box: kept as they set it, whatever the game)
-const seatsDefault = () => (phoneLike() ? 1 : openRooms() ? maxSeats() : 2);
-const betaSeats = () => seatCount() < 3 || openRooms();      // (the box's "beta" tag hidden: 3 pilots and more are beta but in open rooms)
+// (a crew's room: the pilot and the Galaxy's two gunners, the registry's defaultSeats)
+const seatsDefault = () => (phoneLike() ? Math.max(1, minSeats()) : openRooms() ? maxSeats() : (gameInfo() && gameInfo().defaultSeats) || 2);
+const betaSeats = () => seatCount() < 3 || openRooms() || privCrewRoom();      // (the box's "beta" tag hidden: 3 pilots and more are beta but in open rooms and crews)
 const minSeats = () => (gameInfo() && gameInfo().minSeats) || 1;
 // (the terrain branch's playtest copy at /terrain/ keeps its own: its RetroVega's saved game is another version's,
 // and the site's storage is shared with /dosbox)
 const SAVE_PREFIX = /^\/terrain\//.test(location.pathname) ? "wcsave-terrain:" : "wcsave:";
-const saveKey = (rel) => `${SAVE_PREFIX}${source.game.id}:${rel.toUpperCase()}`;
+// (a program may keep another's saved games: Privateer's crew programs, the registry's `savesOf`)
+const saveGameId = () => (gameInfo() && gameInfo().savesOf) || source.game.id;
+const saveKey = (rel) => `${SAVE_PREFIX}${saveGameId()}:${rel.toUpperCase()}`;
 // A registry entry's saves may be patterns ("*.SAV": Privateer names its saved games after what the player types):
 // then they are the files at the top of the game directory that match, and the copies of such files this browser
 // keeps.  A game with names only (every other) gets its list as it is.
@@ -771,7 +921,7 @@ const isSavePattern = (rel) => rel.includes("*");
 const savesByPattern = () => savePatterns().some(isSavePattern);
 const savePatternRe = (pat) => new RegExp("^" + pat.toUpperCase().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
 function keptSaveNames() {
-  const prefix = source ? `${SAVE_PREFIX}${source.game.id}:` : null;
+  const prefix = source ? `${SAVE_PREFIX}${saveGameId()}:` : null;
   const out = [];
   try {
     for (let i = 0; prefix && i < localStorage.length; i++) {
@@ -807,7 +957,11 @@ function storeSave(rel, data) {
   try {
     let bin = "";
     for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    localStorage.setItem(saveKey(rel), JSON.stringify({ when: Date.now(), b64: btoa(bin) }));
+    const value = JSON.stringify({ when: Date.now(), b64: btoa(bin) });
+    localStorage.setItem(saveKey(rel), value);
+    // (a split screen's frame of another site: its saves kept by the parent too, in this site's storage -- the frame's
+    // own is apart from it, the browser's for this pair of sites alone)
+    if (SPLIT_REMOTE) toParent({ t: "split-save", key: saveKey(rel), value });
     return true;
   } catch (e) {
     log("save games: this browser would not store the copy: " + (e && e.message ? e.message : e));
@@ -904,9 +1058,11 @@ function listSaves() {
   }
 }
 
+const SAVE_HINT = $("saveHint").textContent;      // (Wing Commander's own; a game's registry `saveHint` its own)
 function describeSaves() {
   const files = saveFiles();
   $("saves").hidden = savePatterns().length === 0;
+  $("saveHint").textContent = (gameInfo() && gameInfo().saveHint) || SAVE_HINT;
   if (!savePatterns().length) return;
   listSaves();
   const kept = files.map(storedSave).filter(Boolean);
@@ -946,7 +1102,7 @@ $("saveDownload").addEventListener("click", () => {
   // (one file as itself; several as one zip, newest first: a page may start only so many downloads at once)
   if (entries.length === 1) { downloadBytes(entries[0].data, entries[0].name); return; }
   const day = new Date().toISOString().slice(0, 10);
-  downloadBytes(zipStore(entries.map((e) => ({ name: e.name, data: e.data, when: e.when }))), `${source.game.id}-saves-${day}.zip`);
+  downloadBytes(zipStore(entries.map((e) => ({ name: e.name, data: e.data, when: e.when }))), `${saveGameId()}-saves-${day}.zip`);
   saveStatus(`${entries.length} save games in one zip file (restore takes the zip, or any of its files).`);
 });
 $("saveFile").addEventListener("change", async (e) => {
@@ -994,10 +1150,17 @@ async function restoreSave(fileName, data) {
 // are for the host's game, which the others learn from its hello.
 const lobbyGameId = () => (isHost() ? (source ? source.game.id : "") : (lobby.games.get(0) || (source ? source.game.id : "")));
 const lobbyCampaign = () => { const g = gameById(lobbyGameId()); return (g && g.campaign) || null; };
-const missionKey = (m) => (m ? `${m.series}/${m.mis}` : "");
+// (a campaign whose first two pilots' ships can be picked with a mission, Wing Commander IV's `ships`: the two types
+// ride with the mission, "series/mis/TYPE1/TYPE2", so every message that carries the host's mission carries them; the
+// menu's own value is the mission alone: missionMenuKey)
+const missionMenuKey = (m) => (m ? `${m.series}/${m.mis}` : "");
+const missionKey = (m) => (m ? missionMenuKey(m) + (m.ships && (m.ships[0] || m.ships[1]) ? `/${m.ships[0] || ""}/${m.ships[1] || ""}` : "") : "");
 function parseMission(v) {
-  const m = /^(\d+)\/(\d+)$/.exec(v || "");
-  return m ? { series: Number(m[1]), mis: Number(m[2]) } : null;
+  const m = /^(\d+)\/(\d+)(?:\/([A-Z0-9_]{0,8})\/([A-Z0-9_]{0,8}))?$/.exec(v || "");
+  if (!m) return null;
+  const out = { series: Number(m[1]), mis: Number(m[2]) };
+  if (m[3] || m[4]) out.ships = [m[3] || "", m[4] || ""];
+  return out;
 }
 // A game with no flight yet (RetroVega): no mission to pick, no flight options.
 const lobbyFlies = () => { const g = gameById(lobbyGameId()); return !(g && g.noFlight); };
@@ -1121,8 +1284,9 @@ function renderMission() {
   const sel = $("mission");
   const c = lobbyCampaign();
   // A mission the host's game does not have (the host changed games) is none.
-  if (lobby.mission && isHost() && !Array.from(sel.options).some((o) => o.value === missionKey(lobby.mission))) lobby.mission = null;
-  sel.value = missionKey(lobby.mission);
+  if (lobby.mission && isHost() && !Array.from(sel.options).some((o) => o.value === missionMenuKey(lobby.mission))) lobby.mission = null;
+  sel.value = missionMenuKey(lobby.mission);
+  renderShipPicks();
   sel.disabled = !isHost() || (running && !(c && c.live));
   // (A room of one flies the game as it is: its own campaign, collisions and
   // all, and a mission picked only where the game takes it itself.  The frame
@@ -1146,15 +1310,16 @@ function renderMission() {
   $("privMouseLabel").title = isArmada() ? ARM_MOUSE_TITLE : PRIV_MOUSE_TITLE;
   $("armHiresLabel").hidden = !isArmada();
   $("wcHiresLabel").hidden = !wcHiresGame();
-  $("privFFLabel").hidden = !isPriv() || one || lobby.privCrew === "crew";     // (one ship: nobody to hit)
-  $("privCrewLabel").hidden = !isPriv() || one;
-  $("privCrew").value = lobby.privCrew;
-  $("privCrew").disabled = !isHost() || lobby.madeRoom === false || running;     // (the room's maker's: not a newcomer's in its seat)
+  $("privFFLabel").hidden = !isPriv() || one || privCrewRoom();     // (one ship: nobody to hit)
   $("privFF").disabled = !isHost();       // (the host's counts, as Collide's)
+  $("privWavesLabel").hidden = !isPriv() || one;     // (alone: the game's own waves anyway)
+  $("privWaves").disabled = !isHost();
   // (Terminal Velocity: the craft each pilot flies as in the others' games, the host's choice)
   $("tvCraftLabel").hidden = $("tvCraftGuestLabel").hidden = !isTvRoom() || one;
   $("tvCraftHost").disabled = $("tvCraftGuest").disabled = !isHost() || running;
   tvCraftOffer();
+  // (Raptor: a pilot shot down, alone out or everybody's wave over: the room's lowest seat's word)
+  $("rapOutLabel").hidden = !isRap() || one;
   if (diff) {
     $("collisions").parentElement.hidden = true;
     lobby.rocks = "on";
@@ -1221,7 +1386,7 @@ function followHost() {
     return;
   }
   switchTo(holderOf(theirs), theirs);
-  if (source && source.game.id === theirs) chatLine(`${who} plays ${esc(g ? g.title : theirs)}: switched to it.`, "sys");
+  if (source && source.game.id === theirs) chatLine(`${who} plays ${esc(g ? g.title : theirs)}: switched to it.${g && g.crew ? ` ${who} flies and you man a turret: launch after ${who} does.` : ""}`, "sys");
   else chatLine(`${who} plays ${esc(g ? g.title : theirs)}, which this browser has no files for: drop them in the Game panel to fly along.`, "sys");
 }
 
@@ -1241,9 +1406,6 @@ const lobby = { game: null, names: new Map(), links: new Map(), flying: new Set(
                 // a game's difficulty (its registry's `difficulty`: RetroVega's), "easy", "medium" or "hard": the
                 // host's, as its own game has it (the settings file the game and the menu both write)
                 difficulty: "medium",
-                // Privateer's room: "own" (everybody flies their own ship) or "crew" (the host flies, the others man
-                // its ship's turrets: docs/privateer.md section 30): the host's choice
-                privCrew: "own",
                 // the exchange mode, "low" (the default) or "high" latency, or
                 // "auto" (the host's game measures the connection and picks,
                 // which proved disruptive in play): the host's choice
@@ -1264,18 +1426,24 @@ let joystickPort = false;  // (the launch put the game port in: a pad was picked
 let seeking = false;  // ("Join open game" is asking the lobby)
 const PRIVATE_KEY = "wc:private";
 const privateOn = () => $("private").checked;  // (the room is kept out of "Join open game")
-// A private room's password, as dosbox3d's page has it (its 4b36d159 and ec18c20f): the box beside Private, there only
-// while Private is ticked, and the game's WCPASSWORD at its launch (Auth: each game takes nothing from a link whose other
-// side gave another password, or none).  The pages say only that the room has one (hello's `pw`), never which; 64
-// characters, as the native games' WCPASSWORD.
+// A private room's password (the user, 2026-12-04: "it could show up when you click private (private you can still
+// click advertise manually, so I think it's kinda silly to have a non-private passworded session)"; "default should be
+// no password of course--it's only if users choose"): the box beside Private, there only while Private is ticked, and
+// the game's WCPASSWORD at its launch (src/wc.proto: Auth -- each game takes nothing from a link whose other side gave
+// another password, or none).  The pages say only that the room has one (hello's `pw`), never which.
+// (64 characters, as the native games' WCPASSWORD: the SDL2 port of WC1 (wc1-re-mp) takes as many)
 const roomPassword = () => (privateOn() ? $("roomPassword").value.trim().slice(0, 64) : "");
 const showPassword = () => { $("roomPassword").hidden = !privateOn(); };
-// The password is settled in the room, before anyone flies: a hello says whether the pilot's game has one (`pw`).  A
-// guest whose game has one says it to the host (seat 0) alone, and only to a host whose hello says it has one ({t: "pw",
-// p}, as the game's own link would at flight).  A host with one answers a guest with another, or none, {t: "password",
-// ok: false}: that guest leaves the room and is told why.  A host with none turns nobody away, and its guests' games fly
-// without theirs (start: WCPASSWORD), so whatever they typed lets them in.  The native port's lobby (net/lobby.c) and
-// dosbox3d's page do the same.  With no password nothing more is said than before.
+// The password is settled in the room, before anyone flies (the user, 2026-12-10: "the password check should happen asap
+// rather than when I'm committed to flying"; "mismatching password rejection should happen before joining and then a well
+// behaved client should leave the room voluntarily"; "blank password should let anyone join"): a hello says whether the
+// pilot's game has one (`pw`), never which.  A guest whose game has one says it to the host (seat 0) alone, and only to a
+// host whose hello says it has one ({t: "pw", p}, as the game's own link would at flight).  A host with one answers a guest
+// with another, or none, {t: "password", ok: false}: that guest leaves the room and is told why.  A host with none turns
+// nobody away, and its guests' games fly without theirs (start: WCPASSWORD), so whatever they typed lets them in.  The
+// SDL2 port's lobby (wc1-re-mp net/lobby.c) does the same.  With no password nothing more is said than before.
+// (on the console as a room is joined and as the game starts, the user, 2026-12-10: "You have set password of length X"
+// or "You have no password set"; the SDL2 port's says the same)
 const passwordLine = (pw) => (pw ? `You have set password of length ${[...pw].length}` : "You have no password set");
 function refusePassword(seat) {
   sendLobby({ t: "password", ok: false }, seat);
@@ -1312,8 +1480,9 @@ function soloGame(code) {
 const ROOM_HINT = $("lobbyHint").textContent;
 const SOLO_HINT = "A room of one, on this page alone: nobody else comes in. Leave it and join a room with Players at 2 or 3 to fly with company.";
 // The seats of a room this page makes: 1, 2 (the default) or 3; a game's registry may allow more (maxSeats).
-// (Privateer's one ship, crewed: the pilot, a gunner a turret, the rest passengers, 6 at most: the emulator's kCrewSeats)
-const seatCount = () => Math.min(isPriv() && lobby.privCrew === "crew" ? 6 : maxSeats(), Math.max(minSeats(), Math.round(Number($("seats").value)) || 2));
+// (Privateer's one ship, crewed: the pilot, a gunner a turret, the rest passengers, 6 at most -- its registry's maxSeats,
+// the emulator's kCrewSeats)
+const seatCount = () => Math.min(maxSeats(), Math.max(minSeats(), Math.round(Number($("seats").value)) || 2));
 // A phone or a tablet makes a room of one to begin with (the user, 2026-11-03,
 // after a host on a phone was dropped at random: "default the number of
 // people per room in mobile to 1..that way mobile players can try the game
@@ -1371,7 +1540,6 @@ const sayHello = (to, reply) => sendLobby({ t: "hello", name: myName(), flying: 
   game: source ? source.game.id : "", voice: voice.choice(),
   mission: isHost() ? missionKey(lobby.mission) : undefined, rocks: isHost() ? lobby.rocks : undefined,
   wingBumps: isHost() ? lobby.wingBumps : undefined, difficulty: isHost() ? lobby.difficulty : undefined,
-  privCrew: isHost() && isPriv() ? lobby.privCrew : undefined,
   latency: isHost() ? lobby.latency : undefined, fps: isHost() ? lobby.fps : undefined,
   capHull: isHost() ? lobby.capHull : undefined, private: isHost() ? privateOn() : undefined,
   // (the room's Private as its maker set it, and when: said by every page in it, the latest kept -- an open room goes
@@ -1543,6 +1711,8 @@ function chatLine(html, cls) {
   div.innerHTML = html;
   const el = $("chatLog");
   el.appendChild(div);
+  // (a room's chat keeps its last 500 lines: one kept growing with every line anybody sent)
+  while (el.childElementCount > 500) el.removeChild(el.firstElementChild);
   el.scrollTop = el.scrollHeight;
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -1643,6 +1813,10 @@ function updateActions() {
     || (advertised.has(normalizeCode(lobby.game ? lobby.game.code : $("room").value.trim()))   // (offered in the lobby by hand: not alone;
         && !hostOffered.has(normalizeCode(lobby.game ? lobby.game.code : $("room").value.trim())));  // by Host itself: nobody may come)
   $("advertise").hidden = !lobby.game || !lobbyReady() || !lobby.game.players.some((p) => !p.occupied);   // (in flight too)
+  // (Wing Commander's split screen: with ?split, on a computer, where Fly Alone would be -- no room, or this page's
+  // alone -- the user, 2026-12-10, "Put behind split flag")
+  $("flySplit").hidden = !WC_SPLIT_OFFERED || PHONE || !source || !splitWcGame(source.game.id) || !source.known || running || !!wrong
+    || (lobby.game ? !aloneInRoom() : linkWaits() || $("join").disabled);
   if (!running) {
     if (wrong) status(wrong);
     else if (!source && !lobby.game) status(linkWaits() ? `Load your game files (step 1) and you are in room ${$("room").value.trim()}; "Join" takes a seat in it without them.` : "Pick a game (the Game menu), then host a room or join one.");
@@ -1650,10 +1824,19 @@ function updateActions() {
     else if (!lobby.game) status(`${source.game.title} is picked: host a room, join an open game, or join a friend's by its code.`);
     else if (soloRoom()) { $("fly").textContent = "Fly"; status(needsPeers ? `Leave this room and host a room for at least ${minSeats()} players.` : `Room ${lobby.game.code} is yours alone: press Fly.`); }
     else if (isHost()) { $("fly").textContent = "Fly (starts everyone)"; status(`You host room ${lobby.game.code}.`); }
+    else if (comeAndGo()) {
+      // (an open room -- Raptor's, Terminal Velocity's, Privateer's: perhaps a one-game page's -- nobody waits for a host:
+      // who flies is joined)
+      const f = lobby.game.players.find((p) => p.occupied && p.id !== lobby.game.selfId && lobby.flying.has(p.id));
+      $("fly").textContent = "Fly";
+      status(f ? `${lobby.names.get(f.id) || `Pilot ${f.id + 1}`} is flying in room ${lobby.game.code}: press Fly to join the flight.`
+        : `You are in room ${lobby.game.code}: press Fly; whoever comes joins you.`);
+    }
     else { $("fly").textContent = "Fly"; status(lobby.flying.has(0) ? "The host is already flying: press Fly to join the mission."
                                                 : "Fly opens once the host flies. To fly alone, leave the room and make your own with Players at 1."); }
   }
   renderTopAction();
+  if (QUICK) quickRender();
 }
 
 // The button at the top of the page, in view however the page is scrolled:
@@ -1785,16 +1968,6 @@ function onLobbyEvent(ev) {
           chatLine(`${esc(m.name)} set the difficulty ${lobby.difficulty}`, "sys");
           renderMission();
         }
-        // (a host's hello without the word -- another game's, an older page's -- is everyone their own)
-        if (ev.from === 0 && !isHost() && (PRIV_CREWS.includes(m.privCrew) ? m.privCrew : "own") !== lobby.privCrew) {
-          lobby.privCrew = PRIV_CREWS.includes(m.privCrew) ? m.privCrew : "own";
-          // (said when the host's word changes; "their own" only after a "crewed": a guest's own last room as a host
-          // may have been one, which is no news of this room)
-          if (lobby.privCrew === "crew") chatLine(`${esc(m.name)} set the room to one ship, crewed: ${esc(m.name)} flies and you man a turret. Launch after ${esc(m.name)} does.`, "sys");
-          else if (lobby.privCrewTold) chatLine(`${esc(m.name)} set the room to everyone their own ship.`, "sys");
-          lobby.privCrewTold = lobby.privCrew === "crew";
-          renderMission();
-        }
         if (ev.from === 0 && !isHost() && typeof m.latency === "string" && latencyMode(m.latency) !== lobby.latency) {
           lobby.latency = latencyMode(m.latency);
           chatLine(`${esc(m.name)} set ${latencyLabel(lobby.latency)}`, "sys");
@@ -1806,6 +1979,8 @@ function onLobbyEvent(ev) {
           renderMission();
         }
         if (ev.from === 0) lobby.hostPrivate = m.private === true;
+        // (a time ahead of ours is no time a box was ticked at: one far ahead would hold the room's Private for good)
+        if (typeof m.roomPrivate === "boolean" && typeof m.privAt === "number" && m.privAt <= Date.now() + 60000 && (!lobby.roomPrivate || m.privAt > lobby.roomPrivate.at)) lobby.roomPrivate = { on: m.roomPrivate, at: m.privAt };
         // (a pilot of the room whose game has a password, and ours has none: the box is shown and the pilot told, once)
         if (m.pw === true && !roomPassword() && !lobby.pwAsked) {
           lobby.pwAsked = true;
@@ -1820,7 +1995,6 @@ function onLobbyEvent(ev) {
         } else if (isHost() && roomPassword() && m.pw !== true) {
           refusePassword(ev.from);
         }
-        if (typeof m.roomPrivate === "boolean" && typeof m.privAt === "number" && (!lobby.roomPrivate || m.privAt > lobby.roomPrivate.at)) lobby.roomPrivate = { on: m.roomPrivate, at: m.privAt };
         if (ev.from === 0 && !isHost() && typeof m.capHull === "boolean" && m.capHull !== lobby.capHull) {
           lobby.capHull = m.capHull;
           if (lobbyCapHull()) chatLine(`${esc(m.name)} set ${capHullLabel(lobby.capHull)}`, "sys");
@@ -1832,7 +2006,9 @@ function onLobbyEvent(ev) {
       } else if (m.t === "voice") {
         void voice.signal(ev.from, m.data);
       } else if (m.t === "chat") {
-        chatLine(`<span class="name">${esc(m.name)}:</span> ${esc(m.text)}`);
+        // (the name the seat gave when it came in, not one a line brings: a line could speak as another pilot; and a
+        // line's length is a line's)
+        chatLine(`<span class="name">${esc(lobby.names.get(ev.from) || String(m.name || "").slice(0, 32))}:</span> ${esc(String(m.text || "").slice(0, 400))}`);
       } else if (m.t === "pw" && isHost() && roomPassword()) {
         if (String(m.p ?? "").trim().slice(0, 64) !== roomPassword()) refusePassword(ev.from);
       } else if (m.t === "password" && ev.from === 0 && !isHost() && m.ok === false) {
@@ -1845,7 +2021,6 @@ function onLobbyEvent(ev) {
         if (typeof m.latency === "string") lobby.latency = latencyMode(m.latency);
         if (typeof m.fps === "number") lobby.fps = fpsValue(m.fps);
         if (typeof m.capHull === "boolean") lobby.capHull = m.capHull;
-        if (PRIV_CREWS.includes(m.privCrew)) lobby.privCrew = m.privCrew;
         renderMission();
         chatLine(`${esc(lobby.names.get(0) || "The host")} started ${esc(missionLabel(lobby.mission))}`, "sys");
         lobby.flying.add(0); renderRoster();
@@ -1941,7 +2116,7 @@ async function resumeRoom() {
   const flying = rejoinsFlying();
   if (!old || old.solo || resuming || (running && !flying)) return;
   resuming = true;
-  const code = old.code, key = "wclobby-" + code;
+  const code = old.code, key = "wclobby-" + code + SPLIT_TAG;
   // (a connection that still looks open -- back from a sleep -- is closed first, without the leave that close() says:
   // the seat is ours to take again with its token; the server would end our new connection's seat on a late leave)
   try { if (old.ws && old.ws.readyState <= 1) old.ws.close(4000, "joining again"); } catch (e) { /* gone */ }
@@ -2025,7 +2200,7 @@ function roomOptions(seats) {
 // Into a room; an open room's that is full: the seat of a pilot silent OPEN_CLAIM_MS (gone without leaving: a tab that
 // crashed, a computer asleep), tried four at a time in no order (the first answer out of range says how many seats
 // there are); a room that lets nobody claim is full.
-const OPEN_ROOM_CODE = /^(PRV|PRF)-/i;
+const OPEN_ROOM_CODE = /^(PRV|PRF|RAP|TV)-/i;
 async function connectRoom(opts) {
   try {
     return await P2PGame.connect(opts);
@@ -2083,7 +2258,7 @@ async function joinRoom({ create = true, game = null } = {}) {
   const solo = create && seatCount() === 1;
   status(solo ? `Making room ${code} for one…` : `Joining room ${code}…`);
   try {
-    const game = solo ? soloGame(code) : await connectRoom({
+    const game = solo ? soloGame(code) : SPLIT_LOCAL ? await localGame(code) : await connectRoom({
       server: serverUrl(),
       code,
       // A room code gets said out loud: nobody who hears it may take a
@@ -2102,16 +2277,14 @@ async function joinRoom({ create = true, game = null } = {}) {
       // when every seat is taken (connectRoom).
       create: !create ? undefined : roomOptions(seatCount()),
       storage: "session",
-      storageKey: "wclobby-" + code,
+      storageKey: "wclobby-" + code + SPLIT_TAG,
       forceRelay: $("relay").checked,
     });
     lobby.game = game;
     lobby.joinedAt = Date.now();
-    // (a room that had pilots in it when we came is theirs: a Privateer room's Ships choice is its maker's, told in its
-    // hello -- ours, from this browser's last room, is no word of this one)
+    // (a room that had pilots in it when we came is theirs: its Private is its maker's, told in its hellos)
     lobby.madeRoom = !game.players.some((p) => p.occupied && p.id !== game.selfId);
     lobby.roomPrivate = lobby.madeRoom ? { on: privateOn(), at: Date.now() } : null;
-    if (isPriv() && !lobby.madeRoom) lobby.privCrew = "own";
     setTimeout(updateActions, GUEST_HELLO_MS + 100);   // (a host still silent then: a native one, not waited for)
     lobby.names.clear(); lobby.links.clear(); lobby.flying.clear(); lobby.games.clear();
     lobby.unsubscribe = game.onEvent(onLobbyEvent);
@@ -2164,7 +2337,16 @@ function clearRoomFromAddress() {
 // was, as well as in the status line.
 async function joinFromLobby(code) {
   const tell = (text) => { status(text); hall.note(text); };
-  if (running) { tell(`Reload the page to join ${code}: this page's game has been started.`); return; }
+  if (running) {
+    // (the address takes the code, so that the reload asked for joins it -- the user, 2026-12-04: "when I reload I lose
+    // the room code that I clicked on...it should be in the new URL so I can join and don't forget cus sometimes it was
+    // just in the chat before and not being advertised")
+    const url = new URL(location.href);
+    url.searchParams.set("room", code);
+    history.replaceState(null, "", withServer(url));
+    tell(`Reload the page to join ${code}: this page's game has been started. The address has ${code} in it now, so the reload joins it.`);
+    return;
+  }
   if (lobby.game && lobby.game.code === code) { tell(`You are in room ${code} already (step 2).`); return; }
   let left = "", leftMade = false;
   if (lobby.game) {
@@ -2186,7 +2368,8 @@ async function joinFromLobby(code) {
   await joinRoom({ create: false });
   if (lobby.game) {
     autoCode = code;
-    tell(`You are in room ${code} (step 2): the host presses Fly when everyone is in.`);
+    tell(comeAndGo() ? `You are in room ${code} (step 2), an open room: press Fly to join whoever is flying; anyone may come and go.`
+      : `You are in room ${code} (step 2): the host presses Fly when everyone is in.`);
     $("setup").scrollIntoView({ block: "nearest", behavior: "smooth" });
   } else {
     const why = $("status").textContent;
@@ -2276,7 +2459,7 @@ function topNote(text, why = "") {
   clearTimeout(topNoteTimer);
   topNoteTimer = setTimeout(() => n.classList.remove("on"), 5000);
 }
-async function joinOpenGame({ series = false } = {}) {
+async function joinOpenGame({ series = false, only = "" } = {}) {
   if (seeking || lobby.game || running || $("join").disabled) return;
   seeking = true;
   renderTopAction();
@@ -2297,7 +2480,8 @@ async function joinOpenGame({ series = false } = {}) {
     const found = await hall.findRooms();
     const rooms = found ? found.rooms : [];
     const able = rooms.filter(canFly);
-    const fit = within ? able.filter(kin) : able;
+    // (`only`: a one-game page's own game, a program of it, nothing else)
+    const fit = only ? able.filter((r) => ((gameById(r.game) || {}).partOf || r.game) === only) : within ? able.filter(kin) : able;
     for (let i = fit.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [fit[i], fit[j]] = [fit[j], fit[i]]; }
     const rank = (r) => (r.game === mine ? 0 : kin(r) ? 1 : 2);
     fit.sort((a, b) => rank(a) - rank(b));
@@ -2310,6 +2494,7 @@ async function joinOpenGame({ series = false } = {}) {
         if (lobby.game || running) return;
       }
       $("room").value = r.code;
+      log(`open game: trying room ${r.code} (${r.game}, ${r.free} free)`);
       await joinRoom({ create: false, game: r.game });
       if (lobby.game) {
         autoCode = r.code;
@@ -2352,8 +2537,6 @@ function leaveRoom() {
   lobby.game = null; lobby.unsubscribe = null; lobby.adopted = false; lobby.backlog = []; lobby.hostPrivate = false; lobby.roomPrivate = null; lobby.pwAsked = false;
   lobby.hostPw = undefined; lobby.pwRefused = false;
   if (lobby.seatsBefore) { $("seats").value = lobby.seatsBefore; lobby.seatsBefore = null; }
-  // (this browser's own Ships choice back: a room's maker's was taken while in its room)
-  try { const v = localStorage.getItem(PRIV_CREW_KEY); lobby.privCrew = PRIV_CREWS.includes(v) ? v : "own"; } catch (e) { lobby.privCrew = "own"; }
   lobby.names.clear(); lobby.links.clear(); lobby.flying.clear(); lobby.games.clear(); lobby.builds.clear();
   // (While the game runs, the button stays: the way out of it.)
   $("lobby").hidden = true; $("leave").hidden = !running; $("share").hidden = true; $("join").disabled = false;
@@ -2384,11 +2567,13 @@ function leaveButton() {
 }
 // A running game is work in progress: closing or reloading the tab asks
 // first, as the browser does for a document not yet saved.
-window.addEventListener("beforeunload", (ev) => { if (running && !leavingForGood) { ev.preventDefault(); ev.returnValue = ""; } });
+// (a split screen's frame never asks: its page's Leave reloads the pair)
+window.addEventListener("beforeunload", (ev) => { if (running && !leavingForGood && !SPLIT_PILOT) { ev.preventDefault(); ev.returnValue = ""; } });
 // An open room's seat goes back at once with the page (closed, reloaded, gone elsewhere): its pilots come and go, and the
 // seat is the next newcomer's -- the others' games see the pilot leave now, not when its links time out
 window.addEventListener("pagehide", (ev) => {
-  if (!ev.persisted && lobby.game && !soloRoom() && comeAndGo()) { try { lobby.game.close(); } catch (e) { /* gone */ } }
+  // (a split screen's frame too: the other frame's game hears its pilot leave and flies on)
+  if (!ev.persisted && lobby.game && !soloRoom() && (comeAndGo() || SPLIT_LOCAL)) { try { lobby.game.close(); } catch (e) { /* gone */ } }
 });
 
 // Host makes the room (or sits down in it, when the code typed is a room that is there); Join, and Enter in the code's
@@ -2489,21 +2674,57 @@ $("fps").addEventListener("change", () => { setFps($("fps").value); $("fps").val
 $("capHull").addEventListener("change", () => setCapHull($("capHull").checked));
 $("mission").addEventListener("change", () => {
   if (!isHost()) return;
+  const ships = lobby.mission && lobby.mission.ships;
   lobby.mission = parseMission($("mission").value);
+  if (lobby.mission && ships && (lobbyCampaign() || {}).ships) lobby.mission.ships = ships;    // (the ships kept)
   renderMission();
   chatLine(`You picked ${esc(missionLabel(lobby.mission))}`, "sys");
   sayHello();
 });
 buildMissionMenu();
 
+// The first two pilots' ships with a picked mission (a campaign's `ships`: Wing Commander IV's): the host's choice,
+// the mission's own ship unless one is picked; shown only with a mission picked (the story's ships are the story's).
+function renderShipPicks() {
+  const c = lobbyCampaign();
+  const ships = c && c.ships;
+  const show = !!ships && !!lobby.mission && lobbyFlies();
+  for (const k of [0, 1]) {
+    const sel = $(`shipPick${k + 1}`);
+    sel.parentElement.hidden = !show || (k === 1 && soloRoom());
+    if (!show) continue;
+    if (sel.dataset.game !== lobbyGameId()) {
+      sel.dataset.game = lobbyGameId();
+      sel.innerHTML = "";
+      const add = (value, text) => { const o = document.createElement("option"); o.value = value; o.textContent = text; sel.appendChild(o); };
+      add("", "the mission's own");
+      for (const sh of ships) add(sh.type, sh.name);
+    }
+    sel.value = (lobby.mission.ships && lobby.mission.ships[k]) || "";
+    sel.disabled = !isHost() || running;
+  }
+}
+for (const k of [0, 1]) {
+  $(`shipPick${k + 1}`).addEventListener("change", () => {
+    if (!isHost() || !lobby.mission) return;
+    const picks = [$("shipPick1").value, $("shipPick2").value];
+    lobby.mission.ships = picks[0] || picks[1] ? picks : undefined;
+    renderMission();
+    const names = picks.map((t) => ((lobbyCampaign().ships || []).find((x) => x.type === t) || {}).name || "the mission's own");
+    chatLine(`Pilot 1 flies ${esc(names[0])}, pilot 2 ${esc(names[1])}`, "sys");
+    sayHello();
+  });
+}
+
 // -- flying --------------------------------------------------------------------
 
-$("fly").addEventListener("click", () => {
+function fly(fromGesture) {
   if (!source || !lobby.game || running || $("fly").disabled) return;
   if (isHost()) for (const [seat, rel] of lobby.builds) if (rel !== "same") chatLine(`${esc(lobby.names.get(seat) || `Player ${seat + 1}`)} won't fly along (${rel === "site" ? "another page" : rel === "newer" ? "this page is out of date" : "their page is out of date"}).`, "sys");
-  if (isHost()) sendLobby({ t: "start", game: source.game.id, mission: missionKey(lobby.mission), rocks: lobby.rocks, wingBumps: lobby.wingBumps, latency: lobby.latency, fps: lobby.fps, capHull: lobby.capHull, privCrew: isPriv() ? lobby.privCrew : undefined });
-  void start(true);
-});
+  if (isHost()) sendLobby({ t: "start", game: source.game.id, mission: missionKey(lobby.mission), rocks: lobby.rocks, wingBumps: lobby.wingBumps, latency: lobby.latency, fps: lobby.fps, capHull: lobby.capHull });
+  void start(fromGesture);
+}
+$("fly").addEventListener("click", () => fly(true));
 // Fly Alone: the empty room left for a room of one of the same code (soloGame: no lobby server, nobody can
 // come in, no advertisement), the mission and the settings picked kept, and the flight started as Fly would
 async function flyAlone() {
@@ -2525,6 +2746,7 @@ async function flyAlone() {
   void start(true);
 }
 $("flySolo").addEventListener("click", () => void flyAlone());
+$("flySplit").addEventListener("click", () => openWcSplitView());
 // (the top's Fly Solo, a phone's: the same, from the top of the page; the game's start scrolls down to it)
 $("topSolo").addEventListener("click", () => void flyAlone());
 $("fullscreen").addEventListener("click", () => goFullscreen());
@@ -2577,6 +2799,7 @@ $("privFace").addEventListener("change", () => { try { localStorage.setItem(PRIV
 const PRIV_HIRES_KEY = "wc:privHires", PRIV_HIRES_COCKPIT_KEY = "wc:privHiresCockpit";
 // (ticked unless this browser unticked it: the user, 2026-11-22, "we can tick it for now by default")
 try { $("privHires").checked = localStorage.getItem(PRIV_HIRES_KEY) !== "0"; } catch (e) { $("privHires").checked = true; }
+if (SPLIT_WC) $("privHires").checked = true;     // (a split screen's game: 640 x 400, as Wing Commander's)
 try { $("privHiresCockpit").checked = localStorage.getItem(PRIV_HIRES_COCKPIT_KEY) !== "0"; } catch (e) { $("privHiresCockpit").checked = true; }
 // ?privclassic=1: Privateer exactly as it was before that work (the user, 2026-11-22: "is there a way on the website to
 // run privateer without high res code loaded at all in case it causes an issue?"): the boxes greyed out, WCPRIVCLASSIC
@@ -2666,33 +2889,29 @@ $("armHires").addEventListener("change", () => {
 // (src/cpu/wcnet_wch.cpp).  WC.EXE itself (The Secret Missions 2's addresses are not mapped yet).
 const WC_HIRES_KEY = "wc:wcHires";
 try { $("wcHires").checked = localStorage.getItem(WC_HIRES_KEY) === "1"; } catch (e) { /* off */ }
+// (a Wing Commander split screen's games: each at 640 x 400 -- the user's "2 640x400 windows side by side" -- whatever
+// the box says in this browser, which keeps it)
+if (SPLIT_WC) $("wcHires").checked = true;
 const wcHiresLevel = () => ($("wcHires").checked ? 2 : 0);
 $("wcHires").addEventListener("change", () => {
   try { localStorage.setItem(WC_HIRES_KEY, $("wcHires").checked ? "1" : "0"); } catch (e) { /* not kept */ }
   const M = running && window.DOSBox;
   if (M && M._wc_web_wc_hires && wcHiresGame()) M._wc_web_wc_hires(wcHiresLevel());
 });
-// Privateer's room, the host's choice (src/cpu/wcnet_priv_session.cpp, crew_from_env; docs/privateer.md section 30; the
-// user, 2026-11-24: "launch privateer in a different mode where player two (for Orion) or three (for galaxy) flies in
-// the turret of the associated ship", "a game mode set in the lobby"): everybody their own ship, or the host's ship
-// with the others in its turrets.  The host's last choice is this browser's next room's.
-const PRIV_CREW_KEY = "wc:privCrew";
-try { const v = localStorage.getItem(PRIV_CREW_KEY); if (PRIV_CREWS.includes(v)) lobby.privCrew = v; } catch (e) { /* the first */ }
-$("privCrew").addEventListener("change", () => {
-  if (!isHost() || lobby.madeRoom === false) { $("privCrew").value = lobby.privCrew; return; }
-  lobby.privCrew = PRIV_CREWS.includes($("privCrew").value) ? $("privCrew").value : "own";
-  try { localStorage.setItem(PRIV_CREW_KEY, lobby.privCrew); } catch (e) { /* not kept */ }
-  if (lobby.game) {
-    chatLine(lobby.privCrew === "crew" ? "One ship, crewed: you fly, the others man your turrets (up to 6 in the room: two gunners, the rest passengers). They launch after you do."
-      : "Everyone their own ship.", "sys");
-    sayHello();
-  }
-  renderMission();
-});
 // (Privateer's friendly fire between pilots, the host's counts: src/cpu/wcnet_priv_session.cpp, ff_from_env)
 const PRIV_FF_KEY = "wc:privFF";
 try { const v = localStorage.getItem(PRIV_FF_KEY); if (["targeted", "always", "never"].includes(v)) $("privFF").value = v; } catch (e) { /* the first */ }
 $("privFF").addEventListener("change", () => { try { localStorage.setItem(PRIV_FF_KEY, $("privFF").value); } catch (e) { /* not kept */ } });
+// (Privateer's waves, the host's counts: wcnet_priv_session.cpp, waves_from_env; medium the default; a ticked Easy box
+// of the day before, wc:privEasy, taken for easy)
+const PRIV_WAVES_KEY = "wc:privWaves";
+$("privWaves").value = "medium";
+try {
+  const v = localStorage.getItem(PRIV_WAVES_KEY);
+  if (["easy", "medium", "hard"].includes(v)) $("privWaves").value = v;
+  else if (localStorage.getItem("wc:privEasy") === "1") $("privWaves").value = "easy";
+} catch (e) { /* medium */ }
+$("privWaves").addEventListener("change", () => { try { localStorage.setItem(PRIV_WAVES_KEY, $("privWaves").value); } catch (e) { /* not kept */ } });
 // Terminal Velocity's craft menus: the registered game's craft of its other planets (the models in its CDROM.POD, the
 // names its briefings'; src/cpu/wcnet_tv_session.cpp's table) after the shareware's, offered while the game here is
 // the registered one (tvCraftOffer); remembered in this browser
@@ -2719,6 +2938,18 @@ for (const id of ["tvCraftHost", "tvCraftGuest"]) {
   try { const v = localStorage.getItem(key); if (v && [...$(id).options].some((o) => o.value === v)) $(id).value = v; } catch (e) { /* the first */ }
   $(id).addEventListener("change", () => { try { localStorage.setItem(key, $(id).value); } catch (e) { /* not kept */ } });
 }
+// Raptor's rule for a pilot shot down (src/cpu/wcnet_rap_session.cpp, WCRAPOUT): "one" (the default: the user,
+// 2026-12-05, "It defaults to just the person who crashed is out") or "all"; remembered in this browser.  A one-game
+// page's own menu (#qOut) is the same choice.
+const RAP_OUT_KEY = "wc:rapOut";
+try { const v = localStorage.getItem(RAP_OUT_KEY); if (v === "one" || v === "all") $("rapOut").value = v; } catch (e) { /* the first */ }
+function rapOutSet(v) {
+  if (v !== "one" && v !== "all") return;
+  $("rapOut").value = v;
+  if ($("qOut")) $("qOut").value = v;
+  try { localStorage.setItem(RAP_OUT_KEY, v); } catch (e) { /* not kept */ }
+}
+$("rapOut").addEventListener("change", () => rapOutSet($("rapOut").value));
 const FULL_START_KEY = "wc:fullStart";
 try { if (sessionStorage.getItem(FULL_START_KEY) === "off") $("fullStart").checked = false; } catch (e) { /* ticked */ }
 $("fullStart").addEventListener("change", () => { try { sessionStorage.setItem(FULL_START_KEY, $("fullStart").checked ? "on" : "off"); } catch (e) { /* not kept */ } });
@@ -2822,6 +3053,19 @@ window.addEventListener("mouseup", (e) => {
 });
 window.addEventListener("blur", endArmadaDrag);
 canvas.addEventListener("blur", endArmadaDrag);
+// Every key and button the game holds let go when the page loses the keyboard or the mouse: the window or the canvas
+// loses the focus, the tab is hidden, the pointer lock is lost.  A release that never reaches the game leaves its key
+// held for it -- Privateer's jump waits for the keys to be let go and stood on a dark picture while one was held (the
+// user, 2026-12-04: "I think the key press problem was real--we should unpress keys when the window loses focus
+// entirely"); src/cpu/wcnet_hooks.cpp wc_web_release_input.
+function releaseGameInput() {
+  const M = window.DOSBox;
+  if (running && M && M._wc_web_release_input) M._wc_web_release_input();
+}
+window.addEventListener("blur", releaseGameInput);
+canvas.addEventListener("blur", releaseGameInput);
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseGameInput(); });
+document.addEventListener("pointerlockchange", () => { if (!document.pointerLockElement) releaseGameInput(); });
 
 // RetroVega's taunt hotkey, Alt+T, is a browser's own menu key outside full
 // screen (Firefox's Tools): with the game in focus the browser is told to leave
@@ -2899,6 +3143,9 @@ function setGameDuck(share) {
   try { const saved = parseInt(localStorage.getItem(GAME_VOLUME_KEY), 10); if (saved >= 0 && saved <= 100) slider.value = String(saved); } catch (e) { /* the whole */ }
   const take = () => { const v = Number(slider.value); gameVolume = (v / 100) ** 2; shown.textContent = `${v}%`; };
   take();
+  // (a Wing Commander split screen's right game is silent: one game's music and effects, the left's -- two AdLibs
+  // playing two scores at once would be noise; the battle is the same one)
+  if (SPLIT_WC && SPLIT_PILOT === 2) gameVolume = 0;
   slider.addEventListener("input", () => {
     take();
     applyGameLevel(0.02);
@@ -2921,7 +3168,7 @@ async function start(fromGesture) {
   // A pad picked "built in" is the game port's joystick, which the game
   // looks for once, when it starts: the port goes into this launch's
   // configuration or into none (see below).
-  joystickPort = controls.builtIn();
+  joystickPort = controls.builtIn() || SPLIT_CURSOR;
   emulatorStarted = true;
   // (The pilot stays in the public lobby while flying: flightOver.)  A room
   // with a seat free is advertised there as the flight begins (the user,
@@ -2973,9 +3220,20 @@ async function start(fromGesture) {
     if (fpsInForce()) env.WCFPS = String(fpsInForce());
     if (together && lobbyCapHull() && lobby.capHull) env.WCCAPHULL = String(CAP_HULL);
     if (cfg.callsign && !solo) env.WCCALLSIGN = cfg.callsign;
+    // (a one-game page: the game's menus passed by, straight into its first level under the call sign, the given one
+    // when none was typed: the registry's `quickStart`, src/cpu/wcnet_rap.cpp's quick start)
+    if (QUICK && gameInfo() && gameInfo().quickStart) {
+      env.WCQUICK = "1"; env.WCCALLSIGN = cfg.callsign || myName();
+    }
     // (a guest of a host whose game has no password flies without its own: refusePassword)
     if (together && roomPassword() && (isHost() || lobby.hostPw !== false)) env.WCPASSWORD = roomPassword();
     if (together) log(passwordLine(env.WCPASSWORD || "") + (roomPassword() && !env.WCPASSWORD ? " (the host has none: the game flies without yours)" : ""));
+    // (a split screen's two games share this page's one thread: each at Low detail (the user, 2026-12-09: "a lower
+    // number of cycles and low shadows and no particles (still large view distance)"), and without the chat's hint
+    // and key ("Don't need 0 to talk thing for split screen"))
+    if (isTv() && (tvLowDetail() || SPLIT_PILOT)) env.WCTVLOW = "1";
+    if (SPLIT_PILOT) env.WCNET_NOHINT = "1";
+    if (SPLIT_PILOT && isTv()) env.WCTVNARROW = "1";
     env.WCGAME = source.game.id;     // (the game this run is for: the TIE demo's room lives from the boot on, wcnet_tiedemo.cpp)
     if (isTie()) env.WCNET_TIE_MOUSE = tfFlight();
     // (each flight starts with the lasers' recharge one step up, wcnet_tie_controls.cpp: a phone or a tablet has no F9,
@@ -2990,8 +3248,11 @@ async function start(fromGesture) {
     if (wcHiresGame() && wcHiresLevel()) env.WCHIRES = "1";
     if (isPriv() && PRIV_CLASSIC) env.WCPRIVCLASSIC = "1";
     if (isPriv() && together) env.WCPRIVFF = $("privFF").value;
-    if (isPriv() && together && lobby.privCrew === "crew") env.WCPRIVCREW = "1";
-    if (isTv() && together && isHost()) env.WCTVLOOKS = `${$("tvCraftHost").value},${$("tvCraftGuest").value}`;
+    if (isPriv() && together) env.WCPRIVWAVES = $("privWaves").value;
+    if (privCrewRoom() && together) env.WCPRIVCREW = "1";
+    // (an open room's craft are its lowest seat's word: every pilot's page gives its own menus')
+    if (isRap() && together) env.WCRAPOUT = $("rapOut").value;
+    if (isTv() && together && (isHost() || comeAndGo())) env.WCTVLOOKS = `${$("tvCraftHost").value},${$("tvCraftGuest").value}`;
     if (cfg.lastname && !solo) env.WCLASTNAME = cfg.lastname;
     if (cfg.firstname && !solo) env.WCFIRSTNAME = cfg.firstname;
     // A wingman's game calls the leader's ship by the leader's callsign (the
@@ -3002,7 +3263,7 @@ async function start(fromGesture) {
     // command line (the registry says which).
     const campaign = gameInfo() && gameInfo().campaign;
     let missionArgs = "";
-    if (lobby.mission && campaign && (together || (solo && campaign.alone && campaign.missionArgs))) {
+    if (lobby.mission && campaign && (together || (solo && campaign.alone && (campaign.missionArgs || campaign.env)))) {
       if (campaign.missionArgs) {
         missionArgs = " " + campaign.missionArgs(lobby.mission);
       } else if (campaign.env) {
@@ -3012,9 +3273,14 @@ async function start(fromGesture) {
         env.SERIES = String(lobby.mission.series);
       }
     }
+    // (a one-game page's game started past its menus by its own command line, the registry's `quickArgs`: RetroVega's
+    // first mission's flight, for every pilot of the room)
+    if (QUICK && gameInfo() && gameInfo().quickArgs && !missionArgs && !(env.MIS !== undefined)) missionArgs = " " + gameInfo().quickArgs;
+    // (a game whose rooms start it another way than alone, with no mission picked: Wolfenstein 3-D's TEDLEVEL start)
+    if (!missionArgs && together && gameInfo() && gameInfo().roomArgs) missionArgs = " " + gameInfo().roomArgs;
     // Any ?env.NAME=value lands in DOSBox's environment: the same knobs as
     // the native build (MIS, SERIES, WCNET_AUTOKEYS, WCNET_LOG, ...).
-    for (const [k, v] of query) if (k.startsWith("env.")) env[k.slice(4)] = v;
+    if (linkOptionsAllowed()) for (const [k, v] of query) if (k.startsWith("env.")) env[k.slice(4)] = v;
     if (env.MIS !== undefined || env.SERIES !== undefined) {
       log(`flying ${missionLabel({ series: Number(env.SERIES || 1), mis: Number(env.MIS || 0) })} straight from the hangar`);
     } else if (missionArgs) {
@@ -3038,12 +3304,23 @@ async function start(fromGesture) {
     const Module = await createWC1RE(config);
 
     status(`Installing ${source.game.title} (${source.files.length} files)…`);
-    installFiles(Module.FS, GAME_ROOT, source.files);
+    const lazy = installFiles(Module.FS, GAME_ROOT, source.files);
     log(`installed ${source.files.length} files of ${source.game.title} under ${GAME_ROOT}`);
+    // (the files kept in the browser's own storage, read by the emulator as it asks: web/lazyfile.js)
+    if (lazy && lazy.length) {
+      const opened = [];
+      for (const l of lazy) {
+        try { opened.push({ path: l.path, file: await opfsFile(l.opfs) }); }
+        catch (e) { throw new Error(`${l.path.slice(GAME_ROOT.length + 1)} is no longer in this browser's storage (${e.message}): load the game's files again`); }
+      }
+      lazyStats = attachLazy(Module, opened);
+      log(`${opened.map((o) => `${o.path.slice(GAME_ROOT.length + 1)} (${mb(o.file.size)})`).join(", ")}: read from this browser's storage as the game asks`);
+    }
     // (a game's own settings made fit for the browser: the registry's `prepare`, TIE Fighter's music)
     if (gameInfo() && gameInfo().prepare) {
       try {
-        const said = gameInfo().prepare(Module.FS, GAME_ROOT, { joystick: joystickPort });
+        const said = gameInfo().prepare(Module.FS, GAME_ROOT, { joystick: joystickPort, lowDetail: isTv() && (tvLowDetail() || !!SPLIT_PILOT),
+          mouse: SPLIT_PILOT && isTv() ? false : undefined, music: SPLIT_PILOT === 2 && isTv() ? false : undefined });
         if (said) log(said);
       } catch (e) {
         log(`preparing ${source.game.title}'s settings: ${e.message || e}`);
@@ -3079,6 +3356,13 @@ async function start(fromGesture) {
     setInterval(keepSaves, 4000);
     setInterval(showPerformance, 1000);
     for (const ev of ["pagehide", "visibilitychange"]) window.addEventListener(ev, keepSaves);
+    // DOOM's own lockstep waits for every player's moves, for as long as it takes: a page that goes (closed, reloaded,
+    // gone elsewhere) leaves the room as it goes, which the others' pages hear at once, and their games are told as
+    // DOOM tells it ("Player 2 left the game") and play on.  Without this they stand still until the link is found
+    // dead, some 16 s (measured).  Only DOOM's rooms: the other games keep a reloading pilot's seat.
+    window.addEventListener("pagehide", () => {
+      if ((isDoom() || isWolf()) && lobby.game && !soloRoom()) { try { lobby.game.close(); } catch (e) { /* gone already */ } }
+    });
     $("fullscreen").hidden = !(screenEl.requestFullscreen || screenEl.webkitRequestFullscreen);   // (an iPhone has none)
     touch.show(true);
     scrollToGame();
@@ -3161,9 +3445,16 @@ function steeringPointer() {
 // user, 2026-11-03: "We have to have a unified lobby...splitting people in an
 // almost abandoned service will not help it grow"; the roster tags each pilot
 // with their game); ?hall=CODE is another one, for tests.
-const lobbyName = query.get("hall") || undefined;
+// (a site's own heading: web/site.js)
+if (TITLE) {
+  document.title = `${TITLE}: cooperative multiplayer in the browser`;
+  const h = document.querySelector("header h1") || document.querySelector("h1");
+  if (h) h.textContent = TITLE;
+}
+const lobbyName = query.get("hall") || LOBBY || undefined;   // (a site's own lobby: web/site.js)
 if (lobbyName) for (const el of document.querySelectorAll("code.lobbyName")) el.textContent = lobbyName + (el.dataset.n || "");
 const hall = initHall({
+  greeting: TITLE ? "Pick a game and host a room, or join an open one. Click advertise to post your room here for others to join." : "",
   code: lobbyName,
   server: serverUrl,
   link: roomLink,
@@ -3202,7 +3493,10 @@ const touch = initTouch({ log, send: (name, down) => {
   if (!M || !M._wc_web_key) return false;
   M._wc_web_key(KEY[name], down);
   return true;
-}, inFlight: () => !!(running && window.DOSBox?._wc_web_in_flight?.()), steer: (x, y) => {
+}, inFlight: () => !!(running && (window.DOSBox?._wc_web_in_flight?.() || (isTv() && window.DOSBox?._wc_web_tv_in_flight?.()))), steer: (x, y) => {
+  // (Raptor and Terminal Velocity fly by their arrow keys, Raptor's controller's stick too: the thumb past 30% of the pad
+  // holds that way's arrow)
+  if (isRap() || isTv()) return touchArrows(x, y);
   // (TIE Fighter and its demo have no steering pointer: the emulator steers them by a stick, the controller's way,
   // right and climbing positive; the thumb up climbs, as the pointer's games do.  Until 2026-11-19 the touch stick
   // looked for a pointer there, found none and steered nothing: the user, "On mobile turning joystick does nothing")
@@ -3220,7 +3514,43 @@ const touch = initTouch({ log, send: (name, down) => {
 }, remap: (id) => (isTie() && id === "touchNav"
   // (TIE Fighter has no navigation map, and a phone no F9: the user, "F9 simply isn't on mobile ... the one button for
   // laser power up/down for now")
-  ? { key: "f9", label: "Lasers", title: "The lasers' recharge rate (F9): each press a step up, to the most, then none, then up again" } : null) });
+  ? { key: "f9", label: "Lasers", title: "The lasers' recharge rate (F9): each press a step up, to the most, then none, then up again" }
+  : isRap() ? RAP_TOUCH[id] || { hidden: true } : isTv() ? tvTouch(id) : null) });
+// Raptor's keys on the touch buttons (its own, as RAP_PAD gives them to a controller): Fire held is Ctrl, Special held
+// Alt (the special weapon), Next special Space, Mega bomb the right Shift; the rest of Wing Commander's are not shown.
+const RAP_TOUCH = {
+  touchFire: { key: "leftctrl", label: "Fire", title: "Hold to fire (Ctrl)" },
+  touchBurn: { key: "leftalt", label: "Special", title: "Hold to fire the special weapon (Alt)" },
+  touchWeapon: { key: "space", label: "Next special", title: "The next special weapon (Space)" },
+  touchMissile: { key: "rightshift", label: "Mega bomb", title: "A mega bomb (the right Shift)" },
+};
+// Terminal Velocity's (its keys: Space fires, Alt the afterburner, A and Z the speed, 1 to 7 a weapon, B the view, Home
+// and PgUp roll: the game's help, "Home/PgUp Roll left/right"; it does not level itself, and a phone had no way to:
+// the user, "right now they have none and it's hard to relevel on mobile")
+const TV_TOUCH = {
+  touchRollLeft: { key: "home", label: "↺ Roll", title: "Hold to roll left (Home)" },
+  touchRollRight: { key: "pageup", label: "Roll ↻", title: "Hold to roll right (PgUp)" },
+  touchFire: { key: "space", label: "Fire", title: "Hold to fire (Space)" },
+  touchBurn: { key: "leftalt", label: "Boost", title: "Hold for the afterburner, once you have picked one up (Alt)" },
+  touchSlower: { key: "z", label: "Speed −", title: "Hold to slow down (Z)" },
+  touchFaster: { key: "a", label: "Speed +", title: "Hold to speed up (A)" },
+  // (no View: the user, "delete the mobile view button--that's not useful")
+};
+// (its Weapon button: the next of the weapons 1 to 7, a tap each; asked again for every tap, so each answer is the next)
+let tvWeapon = 0;
+const tvNextWeapon = () => String((tvWeapon = tvWeapon % 7 + 1));
+const tvTouch = (id) => (id === "touchMissile"
+  ? { key: tvNextWeapon(), label: "Weapon", title: "The next weapon (1 to 7: those picked up)" }
+  : TV_TOUCH[id] || { hidden: true });
+const touchHeld = new Set();
+function touchArrows(x, y) {
+  const M = running && window.DOSBox;
+  if (!M || !M._wc_web_key) return false;
+  const want = new Set([x < -0.3 && "left", x > 0.3 && "right", y < -0.3 && "up", y > 0.3 && "down"].filter(Boolean));
+  for (const k of [...touchHeld]) if (!want.has(k)) { M._wc_web_key(KEY[k], 0); touchHeld.delete(k); }
+  for (const k of want) if (!touchHeld.has(k)) { M._wc_web_key(KEY[k], 1); touchHeld.add(k); }
+  return true;
+}
 
 // TIE Fighter's flight controls (src/cpu/wcnet_tie_controls.cpp): the mouse points to aim, drags to steer (the
 // game's own), or steers nothing (the keyboard alone, a joystick); the arrows always steer.  Remembered in this
@@ -3234,13 +3564,15 @@ const isTfd = () => !!(gameInfo() && gameInfo().id === "tiedemo");
 // (X-Wing Collector's CD: the demo's engine, the same flight keys and Flight choice: wcnet_tiedemo_controls.cpp built for it)
 const isXw = () => !!(gameInfo() && gameInfo().id === "xwing");
 const isTie = () => isTf() || isTfd() || isXw();
-const isPriv = () => !!(gameInfo() && (gameInfo().id === "priv" || gameInfo().id === "privrf"));
+const isPriv = () => !!(gameInfo() && (gameInfo().partOf || gameInfo().id) === "priv");
 const isWc1 = () => !!(gameInfo() && (gameInfo().id === "wc1" || gameInfo().id === "wc1sm2"));
 // (Wing Commander 1, The Secret Missions 2, Wing Commander II and its Special Operations 1, 2 and 3 at 640 x 400:
 //  src/cpu/wcnet_wch.cpp)
 const wcHiresGame = () => isWc1() || !!(gameInfo() && (gameInfo().id === "wc2" || gameInfo().partOf === "wc2"));
 const isTv = () => !!(gameInfo() && gameInfo().id === "tv");
 const isRap = () => !!(gameInfo() && gameInfo().id === "rap");
+const isDoom = () => !!(gameInfo() && gameInfo().id === "doom");
+const isWolf = () => !!(gameInfo() && gameInfo().id === "wolf");
 // (the room's game, the loaded one's or the lobby's)
 function isTvRoom() { return lobbyGameId() === "tv" || isTv(); }
 function tfFlight() {
@@ -3315,29 +3647,107 @@ const RAP_PAD = {
   lock: { keys: [], label: "Lock target (nothing in Raptor)" },
   comms: { keys: [], label: "Communications (nothing in Raptor)" },
 };
+// DOOM's keys for a controller's buttons (its own defaults, DEFAULT.CFG's): Ctrl fires, Space opens doors and works
+// switches, the right Shift runs, Alt held sidesteps with left and right; Tab is the map, Enter and Esc its menus;
+// the rest pick weapons (DOOM has a key for each, none for "the next").  The stick and the D-pad are its arrows:
+// forward, back and turning (stickKeys below).
+// Wolfenstein 3-D's keys for a controller's buttons (its own defaults): Ctrl fires, Space opens doors and pushes
+// walls, the right Shift runs, Alt held sidesteps; 1 to 4 pick a weapon.  The stick and the D-pad are its arrows.
+const WOLF_PAD = {
+  guns: { keys: ["leftctrl"], label: "Fire guns (Wolfenstein: fire)" },
+  missile: { keys: ["space"], label: "Fire missile (Wolfenstein: open a door, push a wall, the lift)" },
+  target: { keys: ["rightshift"], label: "Change target (Wolfenstein: run, held)" },
+  weapon: { keys: ["leftalt"], label: "Change weapon (Wolfenstein: sidestep, held with left or right)" },
+  faster: { keys: ["3"], label: "Speed up (Wolfenstein: the machine gun)" },
+  slower: { keys: ["2"], label: "Slow down (Wolfenstein: the pistol)" },
+  burner: { keys: ["4"], label: "Afterburner (Wolfenstein: the chain gun)" },
+  nav: { keys: ["esc"], label: "Navigation map (Wolfenstein: Esc, its menu)" },
+  auto: { keys: ["enter"], label: "Autopilot (Wolfenstein: Enter in its menus)" },
+  up: { keys: [], label: "Up (Wolfenstein: the D-pad and the stick walk and turn)" },
+  down: { keys: [], label: "Down (Wolfenstein: the D-pad and the stick walk and turn)" },
+  gunsel: { keys: ["1"], label: "Change guns (Wolfenstein: the knife)" },
+  lock: { keys: ["y"], label: "Lock target (Wolfenstein: Y, yes to its questions)" },
+  comms: { keys: [], label: "Communications (nothing in Wolfenstein)" },
+};
+const DOOM_PAD = {
+  guns: { keys: ["leftctrl"], label: "Fire guns (DOOM: fire)" },
+  missile: { keys: ["space"], label: "Fire missile (DOOM: open a door, work a switch)" },
+  target: { keys: ["rightshift"], label: "Change target (DOOM: run, held)" },
+  weapon: { keys: ["leftalt"], label: "Change weapon (DOOM: sidestep, held with left or right)" },
+  faster: { keys: ["3"], label: "Speed up (DOOM: the shotgun)" },
+  slower: { keys: ["2"], label: "Slow down (DOOM: the pistol)" },
+  burner: { keys: ["4"], label: "Afterburner (DOOM: the chaingun)" },
+  nav: { keys: ["esc"], label: "Navigation map (DOOM: Esc, its menu)" },
+  auto: { keys: ["enter"], label: "Autopilot (DOOM: Enter in its menus)" },
+  up: { keys: [], label: "Up (DOOM: the D-pad and the stick walk and turn)" },
+  down: { keys: [], label: "Down (DOOM: the D-pad and the stick walk and turn)" },
+  gunsel: { keys: ["5"], label: "Change guns (DOOM: the rocket launcher)" },
+  lock: { keys: ["tab"], label: "Lock target (DOOM: the map)" },
+  comms: { keys: ["1"], label: "Communications (DOOM: the fist or the chainsaw)" },
+};
 const rapKeys = (id) => {
   const k = RAP_PAD[id];
   if (!k) return null;
   const M = running && window.DOSBox;
   return k.flight && M && M._wc_web_in_flight && M._wc_web_in_flight() ? k.flight : k.keys;
 };
+// Terminal Velocity's keys on a controller not picked "Built in" (its own keys, as TV_TOUCH has them): the stick and
+// the D-pad are its arrows, the right stick sideways its rolls (Home, PgUp).  Until 2026-12-07 a pad had Wing
+// Commander's: the D-pad's up and down were WC's Up and Down keys, its left and right nothing, and the stick moved a
+// mouse the game does not read in flight (the page did not know TV was flying): the user, "terminal velocity left and
+// right joystick keys do not work", "up and down do", "this is a real joystick in web"
+const TV_PAD = {
+  guns: { keys: ["space"], label: "Fire guns (Terminal Velocity: fire, Space)" },
+  missile: { keys: () => [tvNextWeapon()], label: "Fire missile (Terminal Velocity: the next weapon, 1 to 7)" },
+  target: { keys: [], label: "Change target (nothing in Terminal Velocity)" },
+  weapon: { keys: ["b"], label: "Change weapon (Terminal Velocity: the view, B)" },
+  faster: { keys: ["a"], label: "Speed up (Terminal Velocity: A)" },
+  slower: { keys: ["z"], label: "Slow down (Terminal Velocity: Z)" },
+  burner: { keys: ["leftalt"], label: "Afterburner (Terminal Velocity: Alt)" },
+  nav: { keys: ["esc"], label: "Navigation map (Terminal Velocity: Esc, its menu)" },
+  auto: { keys: ["enter"], label: "Autopilot (Terminal Velocity: Enter, in its menus)" },
+  up: { keys: [], label: "Up (Terminal Velocity: the D-pad and the stick fly the ship)" },
+  down: { keys: [], label: "Down (Terminal Velocity: the D-pad and the stick fly the ship)" },
+  gunsel: { keys: [], label: "Change guns (nothing in Terminal Velocity)" },
+  lock: { keys: [], label: "Lock target (nothing in Terminal Velocity)" },
+  comms: { keys: ["0"], label: "Communications (Terminal Velocity: 0, the comms prompt)" },
+};
+const tvKeys = (id) => { const k = TV_PAD[id]; return !k ? null : typeof k.keys === "function" ? k.keys() : k.keys; };
+// (a split screen's game: its controller -- the first pad the left pilot's, the second the right's; one pad alone the
+// right pilot's when it flies by keys and pad, else the left's)
+function splitPad(list) {
+  const pads = [...list].sort((x, y) => (x.index || 0) - (y.index || 0)), key = (p) => `${p.index}:${p.id}`;
+  const rightPad = SPLIT_P2 === "keys";
+  if (SPLIT_PILOT === 1) return pads.length >= 2 || (pads.length === 1 && !rightPad) ? key(pads[0]) : "none";
+  if (!rightPad) return "none";
+  return pads.length >= 2 ? key(pads[1]) : pads.length === 1 ? key(pads[0]) : "none";
+}
 const controls = initControls({
+  storageSuffix: SPLIT_TAG,
+  autoPad: SPLIT_PILOT ? splitPad : undefined,
   module: () => (running && window.DOSBox) || null,
+  inFlight: (M) => !!(M._wc_web_in_flight() || (isTv() && M._wc_web_tv_in_flight?.())),
   // (TIE Fighter: a controller steers through the emulator's stick, whatever the mouse does, rolls on the keypad's
   // Ins and Del as the emulator has it, and fires with the mouse's button, the game's own trigger)
   // (Privateer too since 2026-11-21: the stick steers whatever the game's options say, the keyboard, the mouse, or the
   // joystick with none on the port, wcnet_priv_controls.cpp; the user, "If I select mouse, the joystick drove around the
   // blue dot ... way too slow to steer"; its roll keys are the keypad's 7 and 9)
   directStick: () => isTie() || isPriv(),
-  rollKeys: () => (isTie() ? { left: "kp0", right: "kpperiod" } : isPriv() ? { left: "kp7", right: "kp9" } : null),
+  rollKeys: () => (isTie() ? { left: "kp0", right: "kpperiod" } : isPriv() ? { left: "kp7", right: "kp9" }
+    : isTv() ? { left: "home", right: "pageup" } : null),
   actionKeys: (id) => {
     if (isArmada() && id === "faster") return ["kpplus"];
     if (isArmada() && id === "slower") return ["kpminus"];
-    return isTie() && tiePad()[id] ? tiePad()[id].keys : isRap() ? rapKeys(id) : null;
+    return isTie() && tiePad()[id] ? tiePad()[id].keys : isRap() ? rapKeys(id) : isTv() ? tvKeys(id)
+      : isDoom() && DOOM_PAD[id] ? DOOM_PAD[id].keys : isWolf() && WOLF_PAD[id] ? WOLF_PAD[id].keys : null;
   },
-  actionLabel: (id) => (isTie() && tiePad()[id] ? tiePad()[id].label : isRap() && RAP_PAD[id] ? RAP_PAD[id].label : null),
+  actionLabel: (id) => (isTie() && tiePad()[id] ? tiePad()[id].label : isRap() && RAP_PAD[id] ? RAP_PAD[id].label
+    : isTv() && TV_PAD[id] ? TV_PAD[id].label
+    : isDoom() && DOOM_PAD[id] ? DOOM_PAD[id].label : isWolf() && WOLF_PAD[id] ? WOLF_PAD[id].label : null),
   // (Raptor: the stick in a wave and the D-pad everywhere are its arrow keys, the stick past 30% of its travel)
-  stickKeys: () => (isRap() ? { left: "left", right: "right", up: "up", down: "down", at: 0.3 } : null),
+  // (Terminal Velocity's too, and its right stick still rolls; DOOM's and Wolfenstein 3-D's arrows walk and turn)
+  stickKeys: () => (isRap() || isDoom() || isWolf() ? { left: "left", right: "right", up: "up", down: "down", at: 0.3 }
+    : isTv() ? { left: "left", right: "right", up: "up", down: "down", at: 0.3, roll: true } : null),
   fireByMouse: () => isTie(),
   // (A controller button without a key of its own is the page's: push to talk.)
   onAction: (id, down) => { if (id === "ptt") voice.ptt(down); },
@@ -3345,7 +3755,8 @@ const controls = initControls({
   builtIn: () => !!(gameInfo() && gameInfo().joystick),
   builtInHint: () => (isPriv()
     ? "Built in: Privateer flies this pad as the joystick on its game port, its own way (the options' JOYSTICK is picked for you as the flight starts): button 1 fires the guns, both buttons a missile; hold button 2 and move the stick to roll and change speed. At a base the stick moves the pointer and button 1 clicks. The other buttons still press their keys."
-    : isArmada() ? "Built in: calibrate JOY 1 in Armada’s Options before entering net play. The game reads the stick and trigger through its joystick port." : null),
+    : isArmada() ? "Built in: calibrate JOY 1 in Armada’s Options before entering net play. The game reads the stick and trigger through its joystick port."
+    : (gameInfo() && gameInfo().joyHint) || null),
   noneChoices: () => (isPriv()
     ? [{ value: "none", label: "Kbd + mouse (shown)", picked: privPointer === "ring" }, { value: "none-game", label: "Keyboard + mouse", picked: privPointer === "game" }]
     : isWc1()
@@ -3355,13 +3766,896 @@ const controls = initControls({
          title: "The game's own keyboard: while Space, Tab or any other key is held, a turn goes on after its arrow is let go" }]
     : null),
   pickNone: (v) => { if (isPriv()) setPrivPointer(v === "none-game" ? "game" : "ring"); else if (isWc1()) setWc1Keys(v === "none-original" ? "original" : "steady"); },
-  joystickPort: () => (running ? joystickPort : null),
+  joystickPort: () => (running && !SPLIT_CURSOR ? joystickPort : null),   // (the split screen's cursor drives the port itself)
   log,
 });
+
+// -- the one-game page (QUICK) ----------------------------------------------------
+//
+// /raptor, /tv and /vega (scripts/make-quick-pages.py; docs/quickplay.md): the user, 2026-12-05, "too hard to navigate
+// this very complex interface ... there's just a play button which tries to find a game to join and if none is
+// available hosts one. as soon as there are 2 players or more the game auto launches ... The player should be ok to
+// fly early ... we need to streamline visitation to flight".  This page's own machinery does all of it, driven from
+// the page's panel (#quick); the rest of the page is there, not shown.
+//   * Play: the game (the copy this browser has, else the free one fetched), then an open room of this game from the
+//     lobby (joinOpenGame, `only` this game), else a room of its own of the game's most seats, offered in the lobby.
+//   * The host's game starts once a second pilot's page has said who it is (and its build is this one's); a guest's
+//     when its host's does (the "start" message, as ever), or at once when the host already flies.
+//   * Start now: the host flies before anybody comes; the room stays offered, and whoever comes joins the flight.
+//   * Start alone: a pilot in a room with others whose game has not started after QUICK_ALONE_MS (30 s) may fly
+//     without them -- any seat may fly in these open rooms, and the others' pages join whoever flies.  A room whose
+//     lowest seat never starts (its page frozen or closed: its seat held OPEN_CLAIM_MS; a /dosbox/ pilot who does not
+//     press Fly) otherwise waited for ever, with nothing to press (the user, 2026-12-06: "if the player has waited for a
+//     while (eg 30 seconds or a minute) an option to start alone should make itself present").
+//   * Two pilots alone in rooms of their own (both pressed Play at once and found nothing) end in one: every 15 s a
+//     host alone asks the lobby, and moves into an open room of this game with fewer seats free, or as many and a
+//     lower code (the other host, asking the same, stays).
+//   * The games whose registry says `quickStart` (Raptor, Terminal Velocity) are started with WCQUICK=1: past their
+//     menus, into the first level under the call sign (start).
+const quick = { want: false, busy: false, goAt: 0, mergeAt: 0, merging: false, said: "", step: "", stepAt: 0, pressedAt: 0, warned: false, waitSince: 0 };
+// (Play's step under way, logged with its time since the press: a Play that seems to do nothing says where it is --
+// scripts/web-quick-stress.sh)
+function quickStep(what) {
+  quick.step = what; quick.stepAt = Date.now();
+  log(`quick: ${what} (${((Date.now() - quick.pressedAt) / 1000).toFixed(1)} s after Play)`);
+}
+const QUICK_MERGE_MS = 15000, QUICK_SETTLE_MS = 2000, QUICK_ALONE_MS = Number(query.get("quickalone")) || 30000;
+function quickName() { return ($("qCallsign").value.trim() || given.name).slice(0, 11); }
+// The others in the room; one of them flying (its seat, or -1); are we its lowest seat (who starts the game when two
+// are in: in an open room -- Raptor's -- whoever made the room may have gone)
+const quickOthers = () => (lobby.game && !soloRoom() ? lobby.game.players.filter((p) => p.occupied && p.id !== lobby.game.selfId) : []);
+const quickFlyer = () => { const f = quickOthers().find((p) => lobby.flying.has(p.id)); return f ? f.id : -1; };
+const quickLowest = () => !!lobby.game && quickOthers().every((p) => p.id > lobby.game.selfId);
+function quickPilots() {
+  const g = lobby.game;
+  if (!g || soloRoom()) return [];
+  return g.players.filter((p) => p.occupied).map((p) => (p.id === g.selfId ? `${myName()} (you)` : lobby.names.get(p.id) || `Pilot ${p.id + 1}`));
+}
+function quickRender() {
+  if (!QUICK || !quickReady) return;
+  const g = gameInfo() && ((gameInfo().partOf || gameInfo().id) === QUICK) ? gameInfo() : gameById(QUICK);
+  const mine = !!source && runs(source, QUICK);
+  document.body.classList.toggle("flying", running);
+  const others = quickOthers().length;
+  // (Not off while the game's files are fetched: a press then waits for them, quickPlay's getGame.  Play went off and on
+  // again as the page fetched the free copy it had just offered, and a press in between was lost: "Play did nothing",
+  // scripts/web-quick-stress.sh, 2026-12-05)
+  $("qPlay").disabled = running || quick.busy || !!lobby.game || (!mine && !demoOf(QUICK) && !holderOf(QUICK));
+  $("qPlay").textContent = lobby.game && !running ? "Waiting…" : "Play";
+  if ($("qSplit")) { $("qSplit").disabled = $("qSplitMore").disabled = $("qPlay").disabled; if ($("qPlay").disabled) $("qSplitMenu").hidden = true; }
+  // (waiting in a room, not flying: since when; a while with others and no start, Start alone)
+  const waiting = !running && !!lobby.game && !soloRoom();
+  if (!waiting) quick.waitSince = 0;
+  else if (!quick.waitSince) quick.waitSince = Date.now();
+  const stuck = waiting && others > 0 && Date.now() - quick.waitSince >= QUICK_ALONE_MS;
+  $("qNow").hidden = running || !lobby.game || (others > 0 && !stuck) || $("fly").disabled;
+  $("qNow").textContent = others > 0 ? "Start alone" : "Start now";
+  $("qNow").title = others > 0 ? "Start the game now without waiting for the others; they join you when theirs is ready"
+    : "Start the game now; whoever comes joins you";
+  $("qFull").hidden = !running || !($("screen").requestFullscreen || $("screen").webkitRequestFullscreen);
+  const wrong = lobby.game ? wrongGame() || buildWrong() : "";
+  let text, state = "";
+  if (running) text = lobby.game && !soloRoom() ? `Flying in room ${lobby.game.code}.` : `${g.short || g.title} is running.`;
+  else if (fetching.size) text = `Getting ${g.short || g.title}…`;
+  else if (quick.busy && !lobby.game) text = seeking ? "Looking for pilots…" : "Getting a room…";
+  else if (wrong) { text = wrong; state = "error"; }
+  else if (lobby.game && !others) text = `Waiting for other players (room ${lobby.game.code}): the game begins when someone joins. If you start now others can join the game in progress.`;
+  else if (stuck && !$("fly").disabled) text = `Waited ${Math.round((Date.now() - quick.waitSince) / 1000)} s in room ${lobby.game.code} and the game has not started: Start alone flies now, and the others join you when they can.`;
+  else if (lobby.game && quickFlyer() >= 0) text = `${lobby.names.get(quickFlyer()) || "A pilot"} is flying: joining…`;
+  else if (lobby.game && quickLowest()) text = `${others + 1} pilots: starting…`;
+  else if (lobby.game) text = `In room ${lobby.game.code}: starting with the others…`;
+  else if (quick.said) { text = quick.said; state = "error"; }
+  else if (!mine && !demoOf(QUICK) && !holderOf(QUICK)) text = `Drop ${g.short || g.title}'s files below to play.`;
+  else text = "Type a call sign (or keep the one given) and press Play.";
+  const el = $("qState");
+  if (el.textContent !== text) el.textContent = text;
+  el.dataset.state = state;
+  const pilots = quickPilots();
+  $("qPilots").innerHTML = pilots.length ? `Pilots: ${pilots.map((n) => `<b>${esc(n)}</b>`).join(", ")}` : "";
+}
+async function quickPlay() {
+  log(`quick: Play pressed${quick.busy ? " (busy)" : ""}${running ? " (running)" : ""}${lobby.game ? ` (in room ${lobby.game.code})` : ""}${$("join").disabled ? " (a join under way)" : ""}`);
+  if (quick.busy || running || lobby.game) return;
+  unlockAudio(true);
+  quick.busy = true; quick.want = true; quick.said = ""; quick.pressedAt = Date.now(); quick.warned = false;
+  $("callsign").value = $("qCallsign").value.trim().slice(0, 11);
+  keepName("callsign");
+  hall.announce();
+  quickRender();
+  try {
+    // (a frame of another site has none of this site's copies: the parent's game comes in a message -- splitSendGame)
+    if (SPLIT_REMOTE && !runs(source, QUICK)) {
+      toParent({ t: "split-need-game", game: QUICK });
+      splitSay("the right pilot's game: its files coming over");
+      for (const until = Date.now() + 180000; Date.now() < until && !runs(source, QUICK);) await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!source || !runs(source, QUICK)) {
+      const h = holderOf(QUICK);
+      quickStep(h ? `the game: ${h}` : "the game: fetching the free one");
+      if (h) switchTo(h, QUICK);
+      else if (demoOf(QUICK)) await getGame(demoOf(QUICK));
+    }
+    if (!source || !runs(source, QUICK)) { quick.said = $("sourceStatus").textContent || "The game could not be loaded."; return; }
+    if (source.game.id !== QUICK && runs(source, QUICK)) setSource(source, QUICK);
+    $("private").checked = false; showPassword();
+    // (?quickhost=1: no room looked for, one hosted at once: the page tests' two lone hosts, scripts/web-quick.mjs RACE)
+    if (!lobby.game && query.get("quickhost") !== "1") {
+      quickStep(`looking for an open room (the lobby: ${hall.inside() ? "in it" : "not in it"}${seeking ? ", a search under way" : ""}${$("join").disabled ? ", a join under way" : ""})`);
+      await joinOpenGame({ only: QUICK });
+    }
+    if (!lobby.game && !running) {
+      $("room").value = "";
+      $("seats").value = String(maxSeats()); seatsSet = true;
+      quickStep(`hosting a room${$("join").disabled ? " (a join under way)" : ""}`);
+      await hostRoom();
+    }
+    if (!lobby.game && !running) quick.said = $("status").textContent || "No room could be had just now: press Play again.";
+    log(`quick: Play ${lobby.game ? `in room ${lobby.game.code}` : running ? "running" : `without a room: ${quick.said}`}`);
+  } catch (e) {
+    quick.said = `Something went wrong: ${e && e.message ? e.message : e}. Press Play again.`;
+    log(`quick: Play failed: ${e && e.stack ? e.stack : e}`);
+  } finally {
+    quick.busy = false; quick.step = "";
+    quickRender();
+  }
+}
+// -- split screen: two games side by side (the split view in this page; each game a page in a frame) -----------------
+//
+// The parent (/tv?split): Play split screen opens the split view -- two frames of this page, one a pilot -- and routes
+// the keyboard: the right pilot's keys (W A S D, Q E roll, Shift fire, Tab afterburner, T G speed, R the next weapon)
+// to the right game as its own (the arrows, Home and PgUp, Space, Alt, A and Z), Y (a second afterburner key) and = -
+// (speed: A is the right pilot's) to the left game as Alt, A and Z, every other key to the left game.  A key goes to
+// one game only and comes back up in the same one; every key is let go when the page loses the focus.  Each game
+// reads its own controller (the first pad the left pilot's, the second the right's: splitPad) and the right game the
+// mouse when its pilot flies by it.  Online (Play split screen): pilot 1 hosts a room of the lobby server as Play
+// would, and pilot 2 joins it by its code -- two seats, others welcome.  Offline (its arrow's menu): the two frames'
+// own room, no server at all.
+const SPLIT_RIGHT = { KeyW: "up", KeyS: "down", KeyA: "left", KeyD: "right", KeyQ: "home", KeyE: "pageup", ControlLeft: "space",
+                      Tab: "leftalt", KeyT: "a", KeyG: "z" };
+const SPLIT_LEFT = { KeyY: "leftalt", Equal: "a", Minus: "z", Enter: "space", NumpadEnter: "space", Numpad0: "space", ControlRight: "space" };
+// (to both games: a question either asks -- "Quit Game (Y/N)" and the rest read the typed letter -- answered whichever
+// asks, Esc and the pause key P in both; Y is the left pilot's afterburner too)
+const SPLIT_BOTH = { KeyY: "y", KeyN: "n", Escape: "esc", KeyP: "p" };
+// Wing Commander's (/dosbox?split): the left pilot on the keyboard's left half, the right pilot on the mouse with the
+// keyboard's right half under the other hand (the user, 2026-12-10: "one to use mouse and the other keyboard with a few
+// keys the mouse player can use (maybe wheel helps cycle guns and missile)").  The game's own keys: Space guns, Enter a
+// missile, Tab the afterburner, = and - the speed, , and . roll, G and W the next gun and missile, T target, L lock,
+// C comms (its answers the digits), N the nav map, A the autopilot (the host's, the left pilot's: a guest's is locked out).
+const WC_SPLIT_LEFT = { KeyW: "up", KeyS: "down", KeyA: "left", KeyD: "right", KeyQ: "comma", KeyE: "period", Space: "space",
+                        KeyF: "enter", Tab: "tab", KeyR: "equals", KeyV: "minus", KeyG: "g", KeyX: "w", KeyT: "t", KeyZ: "l",
+                        KeyC: "c", KeyB: "n", Backquote: "a" };
+const WC_SPLIT_RIGHT = { KeyI: "equals", KeyK: "minus", KeyJ: "comma", KeyL: "period", KeyH: "tab", KeyU: "t", KeyO: "l",
+                         Semicolon: "c", Enter: "enter", ShiftRight: "tab", ArrowUp: "equals", ArrowDown: "minus", Comma: "comma", Period: "period",
+                         ArrowLeft: "comma", ArrowRight: "period", Digit6: "1", Digit7: "2", Digit8: "3", Digit9: "4", Digit0: "5",
+                         NumpadAdd: "equals", NumpadSubtract: "minus", Numpad0: "tab", NumpadEnter: "enter", NumpadDecimal: "l",
+                         NumpadDivide: "t", NumpadMultiply: "c", Numpad1: "1", Numpad2: "2", Numpad3: "3", Numpad4: "4",
+                         Numpad5: "5", Numpad6: "6", Numpad7: "7", Numpad8: "8", Numpad9: "9" };
+// (to both: Esc skips a scene and leaves a menu, P pauses -- the room's games stand still together -- and Y and N
+// answer whichever game asks)
+const WC_SPLIT_BOTH = { KeyY: "y", KeyN: "n", Escape: "esc", KeyP: "p" };
+// Privateer's (the user, 2026-12-10, "Can we do that too": its crew -- the left pilot flies, the right mans the turret
+// -- and its open rooms): Wing Commander's keys, and the jump (J) and the nav map for the right pilot too (each flies
+// a ship of its own in an open room); its roll is the keypad's 7 and 9 (splitGameKey); no Y or N to both
+// (Esc too is each pilot's own -- it leaves a base's screen, and the two careers are apart in an open room -- the
+// right pilot's on Backspace)
+const PRIV_SPLIT_LEFT = { ...WC_SPLIT_LEFT, KeyY: "j", Escape: "esc" };
+const PRIV_SPLIT_RIGHT = { ...WC_SPLIT_RIGHT, KeyN: "j", KeyM: "n", Slash: "a", Backspace: "esc" };
+const PRIV_SPLIT_BOTH = { KeyP: "p" };
+// (a key not in the tables goes to the left game only from the keyboard's left half: its F keys, its digits 1-5 -- the
+// comms' answers -- and its own Shift, Ctrl and Caps Lock; with an Alt held the key goes as it is to that Alt's game,
+// the left Alt's the left game, the right Alt's the right game: Alt+O, Privateer's options, and the like)
+const SPLIT_LEFT_REST = /^(F\d+|Digit[1-5]|ShiftLeft|ControlLeft|CapsLock)$/;
+const splitGameKey = (kind, name) => (kind === "priv" ? { comma: "kp7", period: "kp9" }[name] || name : name);
+const SPACE_KEY = "wcTvSplitSpace";      // (who Space fires for: "left" the default, or "right"; kept in this browser)
+const spaceFor = () => { try { return localStorage.getItem(SPACE_KEY) === "right" ? "right" : "left"; } catch (e) { return "left"; } };
+// (KeyboardEvent.code -> the emulator's key name, gamepad.js's KEY)
+function splitKeyName(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
+  if (/^Numpad[0-9]$/.test(code)) return "kp" + code.slice(6);
+  return { Space: "space", Enter: "enter", Escape: "esc", Tab: "tab", Backspace: "backspace", ShiftLeft: "leftshift",
+           ShiftRight: "rightshift", ControlLeft: "leftctrl", ControlRight: "rightctrl", AltLeft: "leftalt", AltRight: "rightalt",
+           ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home", End: "end", PageUp: "pageup",
+           PageDown: "pagedown", Insert: "insert", Delete: "delete", Minus: "minus", Equal: "equals", Backquote: "grave",
+           BracketLeft: "leftbracket", BracketRight: "rightbracket", Semicolon: "semicolon", Quote: "quote", Comma: "comma",
+           Period: "period", Slash: "slash", Backslash: "backslash", CapsLock: "capslock", NumpadAdd: "kpplus",
+           NumpadSubtract: "kpminus", NumpadMultiply: "kpmultiply", NumpadDivide: "kpdivide", NumpadEnter: "kpenter",
+           NumpadDecimal: "kpperiod" }[code] || null;
+}
+let splitView = null;           // { el, a, b, local, space, held: Map(code -> [{ frame, name }]), count: Map(frame:name -> n) }
+// (a message to one of the split view's frames, to its own origin)
+function splitPost(frame, m, transfer) {
+  const v = splitView;
+  try { frame.contentWindow.postMessage(m, frame === v.b ? v.originB : location.origin, transfer || []); } catch (e) { /* not there yet */ }
+}
+function splitSend(frame, name, down) {
+  let ok = false;
+  if (KEY[name]) { splitPost(frame, { t: "split-key", k: KEY[name], down: down ? 1 : 0 }); ok = true; }
+  if (query.get("splitkeylog")) log(`split screen: ${name} ${down ? "down" : "up"} to the ${frame === splitView.a ? "left" : "right"} game${ok ? "" : " (not there)"}`);
+}
+// A key of the keyboard, the parent's or a frame's (the frames hand theirs up): to one game.
+function splitKey(code, down, repeat) {
+  const v = splitView;
+  if (!v || repeat) return;
+  const held = v.held, slot = (f, n) => (f === v.a ? "a:" : "b:") + n;
+  if (!down) {
+    if (code === "AltLeft" || code === "AltRight") v.alt = null;
+    const h = held.get(code);
+    if (!h) return;
+    held.delete(code);
+    for (const x of h) {
+      const k = slot(x.frame, x.name), n = (v.count.get(k) || 1) - 1;
+      if (n > 0) v.count.set(k, n); else { v.count.delete(k); splitSend(x.frame, x.name, false); }
+    }
+    return;
+  }
+  if (held.has(code)) return;
+  if (v.kind === "wc" || v.kind === "priv") {
+    const [L, R, B] = v.kind === "priv" ? [PRIV_SPLIT_LEFT, PRIV_SPLIT_RIGHT, PRIV_SPLIT_BOTH] : [WC_SPLIT_LEFT, WC_SPLIT_RIGHT, WC_SPLIT_BOTH];
+    let sends;
+    if (code === "AltLeft" || code === "AltRight") {
+      v.alt = code === "AltLeft" ? v.a : v.b;
+      sends = [{ frame: v.alt, name: "leftalt" }];
+    } else if (v.alt && splitKeyName(code)) sends = [{ frame: v.alt, name: splitKeyName(code) }];
+    else if (B[code]) sends = [{ frame: v.a, name: B[code] }, { frame: v.b, name: B[code] }];
+    else if (R[code]) sends = [{ frame: v.b, name: splitGameKey(v.kind, R[code]) }];
+    else if (L[code]) sends = [{ frame: v.a, name: splitGameKey(v.kind, L[code]) }];
+    else sends = SPLIT_LEFT_REST.test(code) && splitKeyName(code) ? [{ frame: v.a, name: splitKeyName(code) }] : [];
+    if (!sends.length) return;
+    held.set(code, sends);
+    for (const x of sends) {
+      const k = slot(x.frame, x.name), n = (v.count.get(k) || 0) + 1;
+      v.count.set(k, n);
+      if (n === 1) splitSend(x.frame, x.name, true);
+    }
+    return;
+  }
+  if (code === "KeyR") { splitPost(v.b, { t: "split-tvweapon" }); return; }
+  const press = (frame, name) => {
+    const k = slot(frame, name), n = (v.count.get(k) || 0) + 1;
+    v.count.set(k, n);
+    if (n === 1) splitSend(frame, name, true);
+  };
+  const sends = [];
+  if (code === "Digit0") return;     // (the chat's key: not in a split screen, the user, 2026-12-09)
+  if (SPLIT_BOTH[code]) { sends.push({ frame: v.a, name: SPLIT_BOTH[code] }, { frame: v.b, name: SPLIT_BOTH[code] }); }
+  if (code === "Space") sends.push({ frame: v.space === "right" ? v.b : v.a, name: "space" });
+  else if (SPLIT_RIGHT[code]) sends.push({ frame: v.b, name: SPLIT_RIGHT[code] });
+  else if (SPLIT_LEFT[code]) sends.push({ frame: v.a, name: SPLIT_LEFT[code] });
+  else if (!SPLIT_BOTH[code] && splitKeyName(code)) sends.push({ frame: v.a, name: splitKeyName(code) });
+  if (!sends.length) return;
+  held.set(code, sends);
+  for (const x of sends) press(x.frame, x.name);
+}
+function splitReleaseAll() {
+  const v = splitView;
+  if (!v) return;
+  for (const code of [...v.held.keys()]) splitKey(code, false, false);
+}
+function openSplitView(local) {
+  if (splitView || running || lobby.game) return;
+  unlockAudio(true);
+  const name = quickName() || "Pilot";
+  const p2 = $("qP2") && $("qP2").value === "keys" ? "keys" : "mouse";
+  const base = splitBase(local);
+  base.set("p2", p2);
+  const space = spaceFor();
+  const keysLeft = `arrows, ${space === "left" ? "Space, " : ""}Enter or keypad 0 fire, Alt or Y burn, = - speed, Home PgUp roll, 1-7 weapons`;
+  const keysRight = p2 === "mouse" ? "flies to the cursor: left button fires, right burns, wheel speed, middle next weapon"
+    : `W A S D, Q E roll, ${space === "right" ? "Space or " : ""}left Ctrl fire, Tab burn, T G speed, R next weapon, or a 2nd controller`;
+  splitFrames({ local, kind: "tv", game: "tv", base, space, leftMouse: false, rightMouse: p2 === "mouse",
+    names: [name.slice(0, 11), `${name.slice(0, 9)} 2`],
+    bar: `<span><b>${esc(name)}</b>: ${esc(keysLeft)}</span><span><b>${esc(name.slice(0, 9))} 2</b>: ${esc(keysRight)}</span>` +
+      `<span>Both: Esc, P pause, Y N</span>` });
+  log(`split screen: ${local ? "offline (the two frames' own room)" : "online (the lobby's room)"}, the right pilot on ${p2}`);
+}
+// (what the two games' pages are told: a test's server, its own lobby, its key scripts passed on; their room's kind)
+function splitBase(local) {
+  const base = new URLSearchParams();
+  for (const [k, val] of query) if (k.startsWith("env.") || /^p[12]\.env\./.test(k) || ["server", "hall", "advertise"].includes(k)) base.set(k, val);
+  base.set("splitnet", local ? "local" : "online");
+  if (local) base.set("lobby", "off");
+  return base;
+}
+const SPLIT_REMOTE_WAIT_MS = 20000;
+// The split view: the bar of keys and two frames of this page, each a pilot's game (src(n): its address).
+function splitFrames({ local, kind, game, base, space, leftMouse, rightMouse, names, bar }) {
+  // (the right pilot's game from SPLIT_SITE, for the games site.js names: its frame page loads this page, /dosbox/ or
+  // /tv/, from here)
+  const remote = splitSiteFor(game);
+  // (p1.env.X / p2.env.X: one game's own setting, a test's key script)
+  const src = (n) => {
+    const q = new URLSearchParams();
+    for (const [k, val] of base) { const m = /^p([12])\.(env\..*)$/.exec(k); if (!m) q.set(k, val); else if (Number(m[1]) === n) q.set(m[2], val); }
+    q.set("splitpilot", String(n)); q.set("callsign", names[n - 1]); q.set("splitparent", location.origin);
+    // (the other site's frame page loads this page from here, web/splitframe/index.html)
+    if (n === 2 && remote) q.set("splitfrom", new URL(".", location.href).href);
+    return (n === 2 && remote ? SPLIT_SITE.replace(/[?#].*$/, "") : location.pathname) + "?" + q;
+  };
+  const el = document.createElement("div");
+  el.id = "splitView";
+  el.innerHTML = `<div id="splitBar">${bar}<span id="splitState">${local ? "offline: the two of you" : "online: others can join"}</span>` +
+    `<button type="button" class="secondary" id="splitFull">Full screen</button><button type="button" class="secondary" id="splitLeave">Leave</button></div>` +
+    `<div id="splitPair"><iframe id="splitA" title="Left pilot" allow="gamepad; fullscreen; autoplay${leftMouse ? "; pointer-lock" : ""}"></iframe>` +
+    `<iframe id="splitB" title="Right pilot" allow="gamepad; fullscreen; autoplay; pointer-lock"></iframe></div>`;
+  document.body.appendChild(el);
+  document.body.classList.add("splitting");
+  const a = el.querySelector("#splitA"), b = el.querySelector("#splitB");
+  // (the left pilot is the keyboard's: its game never takes the mouse -- Wing Commander's only outside flight, for the
+  // menus and the barracks; the right one takes it when its pilot flies by it)
+  if (!leftMouse) a.style.pointerEvents = "none";
+  if (!rightMouse) b.style.pointerEvents = "none";
+  splitView = { el, a, b, local, kind, game, space, held: new Map(), count: new Map(), ready: new Set(),
+                originB: remote ? new URL(SPLIT_SITE).origin : location.origin };
+  if (remote) log(`split screen: the right pilot's game from ${splitView.originB} (a process of its own)`);
+  // (the other site out of reach -- a computer offline, that site down: the right pilot's game from this page's own site
+  // after SPLIT_REMOTE_WAIT_MS, both games then on one thread)
+  if (remote) setTimeout(() => {
+    const v = splitView;
+    if (!v || v.ready.has(2)) return;
+    log(`split screen: nothing from ${v.originB} in ${SPLIT_REMOTE_WAIT_MS / 1000} s: the right pilot's game from this site instead`);
+    v.originB = location.origin;
+    const q = new URL(b.src).searchParams;
+    q.delete("splitfrom");
+    b.src = location.pathname + "?" + q;
+  }, SPLIT_REMOTE_WAIT_MS);
+  a.src = src(1);
+  b.src = src(2);
+  el.querySelector("#splitFull").addEventListener("click", () => { (el.requestFullscreen || el.webkitRequestFullscreen).call(el); el.focus(); });
+  el.querySelector("#splitLeave").addEventListener("click", () => location.reload());
+  el.tabIndex = -1;
+  el.focus();
+}
+// (the right pilot's frame of another site asks for the game: the parent's loaded copy, its files as they are, and this
+// browser's saved games -- the frame's storage has none of them)
+const SPLIT_SAVES_MAX = 8 << 20;
+async function splitSendGame(v) {
+  // (Terminal Velocity's page has not loaded the game itself: its frames do; the parent then loads it for the frame of
+  // another site, this browser's copy or the site's shareware)
+  if (v.game && !runs(source, v.game)) {
+    const h = holderOf(v.game);
+    try { if (h) switchTo(h, v.game); else if (demoOf(v.game)) await getGame(demoOf(v.game)); } catch (e) { /* below */ }
+    for (const until = Date.now() + 60000; Date.now() < until && !runs(source, v.game);) await new Promise((r) => setTimeout(r, 250));
+  }
+  const s = source;
+  if (!s || !s.files || !s.files.length || s.files.some((f) => !(f.data instanceof Uint8Array))) {
+    $("splitState") && ($("splitState").textContent = "this game's files cannot be handed to the right pilot's frame");
+    return;
+  }
+  const saves = [];
+  let size = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(SAVE_PREFIX)) continue;
+      const val = localStorage.getItem(k) || "";
+      if (size + val.length > SPLIT_SAVES_MAX) break;
+      size += val.length;
+      saves.push([k, val]);
+    }
+  } catch (e) { /* none */ }
+  const bytes = s.files.reduce((n, f) => n + f.data.length, 0);
+  log(`split screen: ${s.game.title}'s ${s.files.length} files (${mb(bytes)}) and ${saves.length} saved games to the right pilot's frame`);
+  splitPost(v.b, { t: "split-game", game: { id: s.game.id }, root: s.root || "", label: s.label || "", files: s.files.map((f) => ({ path: f.path, data: f.data })), saves });
+}
+// (a saved game the right pilot's frame of another site made: this site's storage keeps it too, the newer of two)
+function splitTakeSave(key, value) {
+  if (typeof key !== "string" || !key.startsWith(SAVE_PREFIX) || typeof value !== "string" || value.length > SPLIT_SAVES_MAX) return;
+  try {
+    const theirs = JSON.parse(value), mine = JSON.parse(localStorage.getItem(key) || "null");
+    if (!theirs || typeof theirs.b64 !== "string") return;
+    if (mine && (mine.when || 0) > (theirs.when || 0)) return;
+    localStorage.setItem(key, value);
+    log(`split screen: the right pilot's saved game ${key.slice(key.lastIndexOf(":") + 1)} kept in this browser`);
+  } catch (e) { /* not kept */ }
+}
+// Wing Commander's split screen (/dosbox?split, a computer's: the Split screen button beside Fly Alone): the game
+// picked, the mission of the room this page hosts alone (its other settings too), else the first; offline, the two
+// frames' own room.  The left pilot on the keyboard's left half, the right on the mouse and the right half
+// (WC_SPLIT_LEFT, WC_SPLIT_RIGHT); each game at 640 x 400, the right one silent.
+const WC_SPLIT_KEYS_LEFT = "W A S D steer, Q E roll, Space guns, F missile, Tab burner, R V speed, G X next gun / missile, T target, Z lock, C comms (1-5), B nav, ` autopilot";
+const WC_SPLIT_KEYS_RIGHT = "mouse steers, left button guns, right missile, wheel next gun / missile, middle target; I K speed, J L roll, H burner, U target, O lock, ; comms (6-0), Enter missile";
+const PRIV_SPLIT_KEYS_LEFT = "W A S D steer, Q E roll, Space guns, F missile, Tab burner, R V speed, G X next gun / weapon, T target, Z lock, C comms (1-5), B nav, ` autopilot, Y jump, Esc, left Alt+key";
+const PRIV_SPLIT_KEYS_RIGHT = "mouse (Alt+O: mouse flying) steers or aims the turret, left button guns, right missile, wheel next gun / weapon, middle target; I K speed, J L roll, H burner, U target, O lock, ; comms (6-0), M nav, / autopilot, N jump, Backspace Esc, right Alt+key";
+function openWcSplitView() {
+  if (splitView || running || !source || !splitWcGame(source.game.id)) return;
+  const kind = splitKind(source.game.id);
+  const keep = lobby.game && aloneInRoom() && kind === "wc" ? { mission: lobby.mission, rocks: lobby.rocks, wingBumps: lobby.wingBumps, latency: lobby.latency, fps: lobby.fps, capHull: lobby.capHull } : null;
+  if (lobby.game) leaveRoom();
+  unlockAudio(true);
+  const name = myName().slice(0, 11) || "Pilot";
+  const base = splitBase(true);
+  base.set("splitgame", source.game.id);
+  base.set("game", source.game.id);
+  if (keep) {
+    if (keep.mission) base.set("mission", missionKey(keep.mission));
+    base.set("rocks", keep.rocks);
+    base.set("bumps", keep.wingBumps);
+    base.set("latency", keep.latency);
+    if (keep.fps) base.set("fps", String(keep.fps));
+    if (keep.capHull) base.set("caphull", "1");
+  }
+  for (const k of ["cycles", "mission", "fps"]) if (query.get(k) && !base.has(k)) base.set(k, query.get(k));
+  const [kl, kr] = kind === "priv" ? [PRIV_SPLIT_KEYS_LEFT, PRIV_SPLIT_KEYS_RIGHT] : [WC_SPLIT_KEYS_LEFT, WC_SPLIT_KEYS_RIGHT];
+  splitFrames({ local: true, kind, game: gameById(source.game.id).partOf || source.game.id, base, leftMouse: true, rightMouse: true,
+    names: [name, `${name.slice(0, 9)} 2`],
+    bar: `<span><b>${esc(name)}</b>: ${esc(kl)}</span><span><b>${esc(name.slice(0, 9))} 2</b>: ${esc(kr)}</span>` +
+      `<span>Both: ${kind === "priv" ? "P pause" : "Esc, P pause, Y N"}</span>` });
+  log(`split screen: ${source.game.title}, ${kind === "priv" ? (gameInfo() && gameInfo().crew ? "the left pilot flies, the right mans the turret" : "an open room of two")
+    : keep && keep.mission ? missionLabel(keep.mission) : "the first mission"}, offline (the two frames' own room)`);
+}
+if (!SPLIT_PILOT) {
+  for (const type of ["keydown", "keyup"]) window.addEventListener(type, (e) => {
+    if (!splitView) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    splitKey(e.code, type === "keydown", e.repeat);
+  }, true);
+  // (the focus gone from the page and its frames: every key let go -- a key let go elsewhere never comes back up here)
+  window.addEventListener("blur", () => setTimeout(() => { if (splitView && !document.hasFocus()) splitReleaseAll(); }, 0));
+  document.addEventListener("visibilitychange", () => { if (document.hidden) splitReleaseAll(); });
+  window.addEventListener("message", (e) => {
+    const v = splitView, m = e.data || {};
+    if (!v || !((e.source === v.a.contentWindow && e.origin === location.origin) || (e.source === v.b.contentWindow && e.origin === v.originB))) return;
+    if (m.t === "split-keyev") { splitKey(String(m.code || ""), !!m.down, !!m.repeat); return; }
+    if (m.t === "split-need-game" && e.source === v.b.contentWindow) { void splitSendGame(v); return; }
+    if (m.t === "split-save" && e.source === v.b.contentWindow) { splitTakeSave(m.key, m.value); return; }
+    if (m.t === "split-ready") {
+      v.ready.add(m.pilot);
+      // (offline: the two games' channel, one end each, once both are there)
+      if (v.local && v.ready.size === 2 && !v.channel) {
+        v.channel = new MessageChannel();
+        splitPost(v.a, { t: "split-port" }, [v.channel.port1]);
+        splitPost(v.b, { t: "split-port" }, [v.channel.port2]);
+        log("split screen: the two games' channel handed over");
+      }
+    } else if (m.t === "split-room" && m.code) {
+      // (online: pilot 1's room, for pilot 2 to join)
+      splitPost(v.b, { t: "split-join", code: m.code });
+      $("splitState") && ($("splitState").textContent = `online, room ${m.code}: others can join`);
+    } else if (m.t === "split-said" && m.text) {
+      $("splitState") && ($("splitState").textContent = m.text);
+    }
+  });
+}
+
+// -- a split screen's game (this page in one of the split view's frames) --
+let splitPort = null;            // (offline: this game's end of the two games' channel, from the parent)
+const splitPortWaiters = [];
+// A room of the two frames alone (offline): the lobby client's room as wc.js and src/wclobby_web.js use it -- its
+// players, its events, its reliable and best-effort sends -- over the parent's MessageChannel.  Seat 0 pilot 1's,
+// seat 1 pilot 2's.  Each says "hi" as it comes; the other is then in the room and linked.
+async function localGame(code) {
+  if (!splitPort) await new Promise((r) => splitPortWaiters.push(r));
+  const self = SPLIT_PILOT - 1, other = 1 - self, port = splitPort;
+  const handlers = new Set(), pending = [];
+  let here = false, said = false;
+  const emit = (ev) => {
+    if (!handlers.size) { pending.push(ev); return; }
+    for (const h of [...handlers]) { try { h(ev); } catch (e) { log(`split screen: ${e && e.stack ? e.stack : e}`); } }
+  };
+  const g = {
+    code, solo: false, local: true, selfId: self, maxPlayers: 2, iceServers: [], closedFlag: false,
+    players: [0, 1].map((id) => ({ id, occupied: id === self, connected: false })),
+    onEvent(fn) {
+      handlers.add(fn);
+      if (pending.length) setTimeout(() => { const evs = pending.splice(0); for (const ev of evs) emit(ev); }, 0);
+      return () => handlers.delete(fn);
+    },
+    sendReliable: async (to, data) => { if (here && !g.closedFlag) port.postMessage({ k: "r", d: data }); },
+    sendBestEffort: (to, data) => { if (here && !g.closedFlag) port.postMessage({ k: "b", d: data }); },
+    close() { if (g.closedFlag) return; g.closedFlag = true; try { port.postMessage({ k: "bye" }); } catch (e) { /* gone */ } },
+  };
+  const hi = () => { if (!said) { said = true; port.postMessage({ k: "hi" }); } };
+  port.onmessage = (e) => {
+    const m = e.data || {};
+    if (m.k === "hi") {
+      hi();
+      if (here) return;
+      here = true;
+      g.players[other].occupied = g.players[other].connected = true;
+      emit({ type: "player-joined", playerId: other });
+      emit({ type: "peer-state", playerId: other, state: "connected" });
+    } else if ((m.k === "r" || m.k === "b") && m.d) {
+      emit({ type: "message", from: other, kind: m.k === "r" ? "reliable" : "best-effort", data: m.d instanceof Uint8Array ? m.d : new Uint8Array(m.d) });
+    } else if (m.k === "bye") {
+      here = false;
+      g.players[other].occupied = g.players[other].connected = false;
+      emit({ type: "player-left", playerId: other, reason: "explicit-leave" });
+    }
+  };
+  hi();
+  log(`split screen: room ${code} of the two games, as player ${self} (no server)`);
+  return g;
+}
+const splitSay = (text) => toParent({ t: "split-said", text });
+async function splitJoin(code) {
+  if (lobby.game || running) return;
+  $("room").value = code;
+  await joinRoom({ create: false, game: QUICK });
+  if (!lobby.game) splitSay(`the right pilot could not join room ${code}: ${$("status").textContent}`);
+}
+async function splitPilotStart() {
+  const cs = (query.get("callsign") || "").trim().slice(0, 11);
+  if (cs) { $("qCallsign").value = cs; $("callsign").value = cs; }
+  toParent({ t: "split-ready", pilot: SPLIT_PILOT });
+  quick.busy = true; quick.want = true; quick.pressedAt = Date.now();
+  try {
+    // (a frame of another site has none of this site's copies: the parent's game comes in a message -- splitSendGame)
+    if (SPLIT_REMOTE && !runs(source, QUICK)) {
+      toParent({ t: "split-need-game", game: QUICK });
+      splitSay("the right pilot's game: its files coming over");
+      for (const until = Date.now() + 180000; Date.now() < until && !runs(source, QUICK);) await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!source || !runs(source, QUICK)) {
+      const h = holderOf(QUICK);
+      if (h) switchTo(h, QUICK);
+      else if (demoOf(QUICK)) await getGame(demoOf(QUICK));
+    }
+    if (!source || !runs(source, QUICK)) { splitSay("the game could not be loaded"); return; }
+    if (source.game.id !== QUICK && runs(source, QUICK)) setSource(source, QUICK);
+    $("private").checked = false;
+    if (SPLIT_LOCAL) {
+      $("room").value = SPLIT_CODE;
+      $("seats").value = "2"; seatsSet = true;
+      await joinRoom({ create: SPLIT_PILOT === 1, game: QUICK });
+    } else if (SPLIT_PILOT === 1) {
+      $("room").value = "";
+      $("seats").value = String(maxSeats()); seatsSet = true;
+      await hostRoom();
+      if (lobby.game) toParent({ t: "split-room", code: lobby.game.code });
+      else splitSay(`no room could be had: ${$("status").textContent}`);
+    }
+    // (online, pilot 2: its room's code comes from the parent, split-join)
+  } catch (e) {
+    log(`split screen: pilot ${SPLIT_PILOT}'s start failed: ${e && e.stack ? e.stack : e}`);
+    splitSay(`something went wrong: ${e && e.message ? e.message : e}`);
+  } finally {
+    quick.busy = false;
+    quickRender();
+  }
+}
+// (a frame of another site: the parent's game and saved games, come in a message -- splitSendGame)
+function splitGameCame(m) {
+  if (runs(source, SPLIT_GAME)) return;
+  const g = gameById(m.game && m.game.id);
+  if (!g) return;
+  let kept = 0;
+  for (const [k, val] of (Array.isArray(m.saves) ? m.saves : []).slice(0, 5000)) {
+    if (typeof k !== "string" || !k.startsWith(SAVE_PREFIX) || typeof val !== "string") continue;
+    try {
+      const mine = JSON.parse(localStorage.getItem(k) || "null"), theirs = JSON.parse(val);
+      if (!mine || (theirs.when || 0) > (mine.when || 0)) { localStorage.setItem(k, val); kept++; }
+    } catch (e) { /* not kept */ }
+  }
+  const files = (Array.isArray(m.files) ? m.files : []).filter((f) => f && typeof f.path === "string" && f.data instanceof Uint8Array);
+  log(`split screen: ${g.title}'s ${files.length} files from the parent page, ${kept} saved games`);
+  setSource({ label: `the parent page's copy${m.label ? ` (${String(m.label).slice(0, 80)})` : ""}`, game: { id: g.id, title: g.title, run: g.run, multiplayer: g.multiplayer },
+              root: String(m.root || ""), files }, SPLIT_GAME);
+}
+// A Wing Commander split screen's game: the game the parent picked, from this browser's saved copies (the frames share
+// its storage); the two frames' room, the left pilot its host; the host flies as soon as the right pilot is in, and the
+// right pilot's game follows it, as a guest's does.
+async function wcSplitStart() {
+  const cs = (query.get("callsign") || "").trim().slice(0, 11);
+  if (cs) $("callsign").value = cs;
+  toParent({ t: "split-ready", pilot: SPLIT_PILOT });
+  try {
+    let tried = false;
+    // (a frame of another site has none of this site's saved copies: the parent's game comes in a message)
+    if (SPLIT_REMOTE) { toParent({ t: "split-need-game", game: SPLIT_GAME }); splitSay("the right pilot's game: its files coming over"); }
+    for (const until = Date.now() + (SPLIT_REMOTE ? 180000 : 60000); Date.now() < until && !runs(source, SPLIT_GAME);) {
+      if (SPLIT_REMOTE) { await new Promise((r) => setTimeout(r, 250)); continue; }
+      const h = holderOf(SPLIT_GAME);
+      if (h && !tried) { tried = true; switchTo(h, SPLIT_GAME); }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!runs(source, SPLIT_GAME)) { splitSay("the game could not be loaded here: load it on the page once (it keeps a copy), then try again"); return; }
+    if (source.game.id !== SPLIT_GAME) setSource(source, SPLIT_GAME);
+    $("room").value = SPLIT_CODE;
+    $("seats").value = "2"; seatsSet = true;
+    await joinRoom({ create: SPLIT_PILOT === 1, game: SPLIT_GAME });
+    if (!lobby.game) { splitSay(`no room: ${$("status").textContent}`); return; }
+    if (SPLIT_PILOT !== 1) return;
+    for (const until = Date.now() + 120000; Date.now() < until && !running;) {
+      if (lobby.game && lobby.names.has(1) && !$("fly").disabled) {
+        log("split screen: the right pilot is in: flying");
+        splitSay("flying: the two of you");
+        fly(false);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (!running) splitSay(`the right pilot's game never came: ${$("status").textContent}`);
+  } catch (e) {
+    log(`split screen: pilot ${SPLIT_PILOT}'s start failed: ${e && e.stack ? e.stack : e}`);
+    splitSay(`something went wrong: ${e && e.message ? e.message : e}`);
+  }
+}
+// A Wing Commander split screen's mouse.  The left game's (the keyboard pilot's) only outside flight: the menus, the
+// barracks, the pointer where it is (its [sdl] autolock=false); in flight nothing of it reaches the game, which would
+// steer by it.  The right game's is the game's own, locked to its picture: the ship turns to it and the left button
+// fires the guns; in flight its right button fires a missile (Enter), its wheel picks the next gun (up: G) or missile
+// (down: W), its middle button the next target (T).
+function splitWcMouse() {
+  const M = () => (running && window.DOSBox) || null;
+  const flying = () => { const m = M(); try { return !!(m && m._wc_web_in_flight && m._wc_web_in_flight()); } catch (e) { return false; } };
+  const key = (name, down) => { const m = M(); if (m && m._wc_web_key && KEY[name]) m._wc_web_key(KEY[name], down ? 1 : 0); };
+  const tap = (name) => { key(name, true); setTimeout(() => key(name, false), 80); };
+  const swallow = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
+  if (SPLIT_PILOT === 1) {
+    for (const t of ["mousemove", "mousedown", "mouseup", "wheel", "pointerdown"]) window.addEventListener(t, (e) => { if (flying()) swallow(e); }, { capture: true, passive: false });
+    return;
+  }
+  let missile = false, wheelAt = 0;
+  window.addEventListener("mousedown", (e) => {
+    if (!flying()) return;
+    if (e.button === 2) { swallow(e); missile = true; key("enter", true); }
+    else if (e.button === 1) { swallow(e); tap("t"); }
+  }, true);
+  window.addEventListener("mouseup", (e) => {
+    if (e.button === 2 && missile) { swallow(e); missile = false; key("enter", false); }
+    else if (e.button === 1 && flying()) swallow(e);
+  }, true);
+  window.addEventListener("wheel", (e) => {
+    if (!flying()) return;
+    swallow(e);
+    const now = performance.now();
+    if (now - wheelAt < 180 || !e.deltaY) return;     // (a notch a pick: a touchpad's stream of small ones too)
+    wheelAt = now;
+    tap(e.deltaY < 0 ? "g" : "w");
+  }, { capture: true, passive: false });
+  window.addEventListener("contextmenu", (e) => e.preventDefault(), true);
+  window.addEventListener("auxclick", (e) => { if (e.button === 1) e.preventDefault(); }, true);
+  window.addEventListener("blur", () => { if (missile) { missile = false; key("enter", false); } });
+  log("split screen: the right pilot flies by the mouse (the game's own)");
+}
+if (SPLIT_PILOT) {
+  window.addEventListener("message", (e) => {
+    if (e.source !== window.parent || e.origin !== SPLIT_PARENT || !e.data) return;
+    const m = e.data;
+    if (m.t === "split-key") { const M = running && window.DOSBox; if (M && M._wc_web_key) M._wc_web_key(Number(m.k) | 0, m.down ? 1 : 0); }
+    else if (m.t === "split-tvweapon") { const M = running && window.DOSBox; if (M && M._wc_web_tv_next_weapon) M._wc_web_tv_next_weapon(); }
+    else if (m.t === "split-port" && e.ports && e.ports[0]) { splitPort = e.ports[0]; splitPortWaiters.splice(0).forEach((f) => f()); }
+    else if (m.t === "split-join" && m.code) void splitJoin(m.code);
+    else if (m.t === "split-game" && SPLIT_REMOTE) splitGameCame(m);
+  });
+  // (the keyboard is the parent's to share out: a key pressed while this frame has the focus is handed up)
+  for (const type of ["keydown", "keyup"]) window.addEventListener(type, (e) => {
+    e.preventDefault(); e.stopImmediatePropagation();
+    toParent({ t: "split-keyev", code: e.code, down: type === "keydown", repeat: e.repeat });
+  }, true);
+  if (SPLIT_CURSOR) splitCursor();
+  if (SPLIT_WC) splitWcMouse();
+  if (!SPLIT_WC) {
+    setInterval(splitNarrowTick, 200);
+    window.addEventListener("resize", splitNarrowTick);
+  }
+}
+
+// A split game's narrow view (src/cpu/wcnet_tv_split.cpp, WCTVNARROW; the user, 2026-12-09: "could we narrow the
+// screens a bit...so they were 512 wide instead of 640? that could help them fit side by side", "the left of the status
+// bar is unimportant--it can be cropped"): while a level is flown the game draws its view in the right 512 columns of
+// its 640, and the frame shows those columns only, as large as they fit; the menus and the rest whole.
+let splitNarrow = null;         // { first, last, of }: the columns shown of the picture's width
+function splitNarrowTick() {
+  const canvas = $("canvas"), M = window.DOSBox;
+  let v = 0;
+  try { v = (M && M._wc_web_tv_narrow && M._wc_web_tv_narrow()) || 0; } catch (e) { v = 0; }
+  const cw = canvas.width || 640, ch = canvas.height || 480;
+  const next = v && cw === 640 ? { first: Math.floor(v / 1000), last: v % 1000, of: cw } : null;
+  const sw = window.innerWidth, sh = window.innerHeight;
+  const key = next ? `${next.first}-${next.last}-${sw}x${sh}-${ch}` : "";
+  if (key === splitNarrowTick.key) return;
+  splitNarrowTick.key = key;
+  splitNarrow = next;
+  document.body.classList.toggle("splitnarrow", !!next);
+  if (!next) { for (const k of ["width", "height", "left", "top"]) canvas.style[k] = ""; return; }
+  const cols = next.last - next.first + 1, scale = Math.min(sw / cols, sh / ch);
+  canvas.style.width = `${cw * scale}px`;
+  canvas.style.height = `${ch * scale}px`;
+  canvas.style.left = `${(sw - cols * scale) / 2 - next.first * scale}px`;
+  canvas.style.top = `${(sh - ch * scale) / 2}px`;
+}
+// The right pilot's cursor (the user: "can we make a cursor like in wing commander and it flies to the cursor", "the
+// mouse to always go towards the cursor without flipping control"): a crosshair over its picture that the mouse moves
+// (its movement while the picture holds the pointer, else the pointer's own place), and the ship turns towards it --
+// the game's own joystick on the game port (VOX.INI joystickActive 2, as a built-in pad), the stick as far over as the
+// cursor is from the picture's middle (all the way at 70% of the way to the edge, nothing within 4% of the middle):
+// above the middle the nose comes up, right of it the ship turns right.  Its left button fires (the stick's button 1),
+// its right the afterburner (button 2), its wheel the speed (the game's A and Z), its middle button the next weapon.
+function splitCursor() {
+  const FULL = 0.7, DEAD = 0.04, SENS = 1.6;
+  let cx = 0, cy = 0, buttons = 0, lastAt = 0, portAt = 0;
+  const ring = document.createElement("div");
+  ring.id = "splitCursor";
+  ring.innerHTML = '<svg viewBox="-20 -20 40 40" width="34" height="34"><circle r="9" fill="none" stroke="#7dffa0" stroke-width="2"/>' +
+    '<path d="M-17 0h7M10 0h7M0 -17v7M0 10v7" stroke="#7dffa0" stroke-width="2"/></svg>';
+  const centre = document.createElement("div");
+  centre.id = "splitCentre";
+  $("screen").append(ring, centre);
+  const canvas = $("canvas");
+  // (the picture as shown: the canvas's box with its picture fitted in it, object-fit contain)
+  const picture = () => {
+    const r = canvas.getBoundingClientRect(), sr = $("screen").getBoundingClientRect();
+    const aspect = (canvas.width || 640) / (canvas.height || 400);
+    let w = r.width, h = r.height;
+    if (splitNarrow) {     // (the canvas's box is its picture; the view the columns shown)
+      const u = w / splitNarrow.of;
+      return { x: r.left - sr.left + splitNarrow.first * u, y: r.top - sr.top, w: (splitNarrow.last - splitNarrow.first + 1) * u, h };
+    }
+    if (w / h > aspect) w = h * aspect; else h = w / aspect;
+    return { x: r.left - sr.left + (r.width - w) / 2, y: r.top - sr.top + (r.height - h) / 2, w, h };
+  };
+  const clamp1 = (v) => (v < -1 ? -1 : v > 1 ? 1 : v);
+  const tap = (name) => { const M = window.DOSBox; if (!M || !M._wc_web_key) return; M._wc_web_key(KEY[name], 1); setTimeout(() => M._wc_web_key(KEY[name], 0), 35); };
+  let mid = false, moved = false, acc = 0;
+  window.addEventListener("mousemove", (e) => {
+    if (mid) {
+      // (the middle button held: dragged up or down, the speed; the cursor stays)
+      e.stopImmediatePropagation();
+      acc += e.movementY || 0;
+      while (Math.abs(acc) >= 6) { moved = true; const up = acc < 0; acc += up ? 6 : -6; tap(up ? "a" : "z"); }
+      return;
+    }
+    const p = picture();
+    if (document.pointerLockElement) {
+      cx = clamp1(cx + (e.movementX || 0) * SENS / (p.w / 2));
+      cy = clamp1(cy + (e.movementY || 0) * SENS / (p.h / 2));
+    } else {
+      const sr = $("screen").getBoundingClientRect();
+      cx = clamp1((e.clientX - sr.left - p.x - p.w / 2) / (p.w / 2));
+      cy = clamp1((e.clientY - sr.top - p.y - p.h / 2) / (p.h / 2));
+    }
+  }, true);
+  window.addEventListener("mousedown", (e) => {
+    if (e.button === 1) { e.preventDefault(); e.stopImmediatePropagation(); mid = true; moved = false; acc = 0; return; }
+    if (e.button === 0) buttons |= 1;
+    if (e.button === 2) buttons |= 2;
+  }, true);
+  window.addEventListener("mouseup", (e) => {
+    if (e.button === 1) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (mid && !moved) window.DOSBox?._wc_web_tv_next_weapon?.();
+      mid = false;
+      return;
+    }
+    if (e.button === 0) buttons &= ~1;
+    if (e.button === 2) buttons &= ~2;
+  }, true);
+  window.addEventListener("wheel", (e) => { e.preventDefault(); tap(e.deltaY < 0 ? "a" : "z"); }, { capture: true, passive: false });
+  window.addEventListener("contextmenu", (e) => e.preventDefault(), true);
+  window.addEventListener("auxclick", (e) => { if (e.button === 1) e.preventDefault(); }, true);
+  window.addEventListener("blur", () => { buttons = 0; mid = false; });
+  const frame = (now) => {
+    requestAnimationFrame(frame);
+    const p = picture();
+    ring.style.left = `${p.x + (cx + 1) / 2 * p.w}px`;
+    ring.style.top = `${p.y + (cy + 1) / 2 * p.h}px`;
+    centre.style.left = `${p.x + p.w / 2}px`;
+    centre.style.top = `${p.y + p.h / 2}px`;
+    ring.hidden = centre.hidden = !running;
+    const M = running && window.DOSBox;
+    if (!M || !M._wc_web_joy || !M._wc_web_joystick) return;
+    if (now - portAt > 2000) { M._wc_web_joystick(1); portAt = now; }
+    // (the stick: past the dead middle, all the way at FULL; up the screen the nose up -- the port's y is "back")
+    const len = Math.hypot(cx, cy), k = len <= DEAD ? 0 : Math.min(1, (len - DEAD) / (FULL - DEAD)) / Math.max(len, 1e-6);
+    const jx = clamp1(cx * k), jy = clamp1(-cy * k);
+    if (now - lastAt > 15) { M._wc_web_joy(jx, jy, buttons); lastAt = now; }
+  };
+  requestAnimationFrame(frame);
+  log("split screen: the right pilot flies to its cursor (the game's joystick)");
+}
+
+// A host alone: an open room of this game that is better to be in (above), moved into
+async function quickMerge() {
+  if (quick.merging || Date.now() < quick.mergeAt) return;
+  quick.mergeAt = Date.now() + QUICK_MERGE_MS;
+  quick.merging = true;
+  try {
+    const found = await hall.findRooms();
+    if (!found || running || !lobby.game || quickOthers().length) return;
+    const mine = lobby.game.code, free = lobby.game.players.filter((p) => !p.occupied).length;
+    const better = found.rooms.filter((r) => ((gameById(r.game) || {}).partOf || r.game) === QUICK && normalizeCode(r.code) !== normalizeCode(mine)
+      && (r.free < free || (r.free === free && r.code < mine)) && canFly(r));
+    if (!better.length) return;
+    better.sort((a, b) => a.free - b.free || (a.code < b.code ? -1 : 1));
+    log(`quick: room ${mine} left for ${better[0].code} (an open ${QUICK} room with ${better[0].free} seats free)`);
+    leaveRoom();
+    for (const r of better) {
+      $("room").value = r.code;
+      await joinRoom({ create: false, game: r.game });
+      if (lobby.game) { autoCode = r.code; return; }
+    }
+    $("room").value = "";
+    await hostRoom();
+  } finally {
+    quick.merging = false;
+    quickRender();
+  }
+}
+function quickTick() {
+  if (!QUICK) return;
+  // (Play busy a long while: said, with the step it is at)
+  if (quick.busy && !quick.warned && Date.now() - quick.pressedAt > 45000) {
+    quick.warned = true;
+    log(`quick: Play still busy after ${((Date.now() - quick.pressedAt) / 1000).toFixed(0)} s, at "${quick.step}" for ${((Date.now() - quick.stepAt) / 1000).toFixed(0)} s (status: ${$("status").textContent})`);
+  }
+  quickRender();
+  if (running || !lobby.game || soloRoom() || !quick.want) { quick.goAt = 0; return; }
+  const others = quickOthers();
+  if (!others.length) {
+    quick.goAt = 0;
+    if (!quick.busy && !SPLIT_PILOT) void quickMerge();     // (a split screen's pilot 1 waits for its pilot 2)
+  } else if (quickFlyer() >= 0 && !$("fly").disabled) {
+    // (somebody flies: joined -- its game takes us in, wherever it is: Raptor's wave caught up with, Terminal
+    // Velocity's level as it stands)
+    log(`quick: pilot ${quickFlyer() + 1} of room ${lobby.game.code} flies: joining`);
+    void start(false);
+  } else if (quickLowest() && others.every((p) => lobby.names.has(p.id)) && !$("fly").disabled) {
+    // (the others' hellos in, so that their pages' builds are known: Fly says no to another build)
+    if (!quick.goAt) quick.goAt = Date.now() + QUICK_SETTLE_MS;
+    if (Date.now() >= quick.goAt) { quick.goAt = 0; log(`quick: ${others.length + 1} pilots in room ${lobby.game.code}: starting`); fly(false); }
+  } else {
+    quick.goAt = 0;
+  }
+}
+if (QUICK) {
+  $("qCallsign").value = $("callsign").value;
+  $("qCallsign").placeholder = given ? given.name : "";
+  $("qCallsign").addEventListener("change", () => { $("callsign").value = $("qCallsign").value.trim().slice(0, 11); keepName("callsign"); hall.announce(); if (lobby.game) { sayHello(); renderRoster(); } });
+  $("qCallsign").addEventListener("keydown", (e) => { if (e.key === "Enter" && !$("qPlay").disabled) $("qPlay").click(); });
+  $("qPlay").addEventListener("click", () => void quickPlay());
+  $("qNow").addEventListener("click", () => { unlockAudio(true); quick.want = true; fly(PHONE); });
+  $("qFull").addEventListener("click", () => goFullscreen());
+  if ($("qLow")) {
+    $("qLow").checked = tvLowDetail();
+    $("qLow").addEventListener("change", () => {
+      const on = $("qLow").checked;
+      try { localStorage.setItem(TV_LOW_KEY, on ? "1" : "0"); } catch (e) { /* this run only */ }
+      if (running && isTv()) window.DOSBox?._wc_web_tv_low_detail?.(on ? 1 : 0);
+      $("qLow").blur();     // (the keys go back to the game)
+    });
+  }
+  // (not ready: shown only with ?split in the address -- the user, 2026-12-08, "hide the button unless you pass ?split
+  // into the browser bar--it's not ready yet")
+  // (and never on a phone or a tablet, ?split or not -- the user: "hide this mode on mobile which could otherwise be very
+  // confusing": one screen, no keyboard)
+  if ($("qSplit") && (!query.has("split") || PHONE)) { for (const id of ["qSplitGroup", "qP2Label", "qSpaceLabel"]) if ($(id)) $(id).style.display = "none"; }
+  if ($("qSpace")) {
+    $("qSpace").value = spaceFor();
+    $("qSpace").addEventListener("change", () => { try { localStorage.setItem(SPACE_KEY, $("qSpace").value); } catch (e) { /* this run only */ } });
+  }
+  if ($("qSplit")) {
+    $("qSplit").addEventListener("click", () => openSplitView(false));
+    const menu = $("qSplitMenu"), more = $("qSplitMore");
+    const showMenu = (on) => { menu.hidden = !on; more.setAttribute("aria-expanded", on ? "true" : "false"); };
+    more.addEventListener("click", (e) => { e.stopPropagation(); showMenu(menu.hidden); });
+    $("qSplitOffline").addEventListener("click", () => { showMenu(false); openSplitView(true); });
+    document.addEventListener("click", (e) => { if (!menu.hidden && !e.target.closest("#qSplitGroup")) showMenu(false); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu.hidden) showMenu(false); });
+    try { $("qP2").value = localStorage.getItem(TV_P2_KEY) || "mouse"; } catch (e) { /* the default */ }
+    $("qP2").addEventListener("change", () => { try { localStorage.setItem(TV_P2_KEY, $("qP2").value); } catch (e) { /* this run only */ } });
+  }
+  if ($("qChoose")) $("qChoose").addEventListener("click", () => $("gamefile").click());
+  if ($("qOut")) { $("qOut").value = $("rapOut").value; $("qOut").addEventListener("change", () => rapOutSet($("qOut").value)); }
+  const qd = $("qDrop");
+  if (qd) {
+    for (const ev of ["dragenter", "dragover"]) qd.addEventListener(ev, (e) => { e.preventDefault(); qd.classList.add("over"); });
+    for (const ev of ["dragleave", "drop"]) qd.addEventListener(ev, () => qd.classList.remove("over"));
+  }
+  // (a room's link -- "Copy link" made it on any page of this game -- joins as /dosbox/'s does: then it is as Play)
+  if (query.get("room")) quick.want = true;
+  quickReady = true;
+  if (SPLIT_PILOT) void splitPilotStart();
+  setInterval(quickTick, 1000);
+  quickRender();
+}
 
 // -- go ------------------------------------------------------------------------
 
 void initSources();
+if (SPLIT_WC) void wcSplitStart();
 // A shared link (?room=CODE) puts a pilot with a game to fly straight into
 // the room, as soon as the game files are there (setSource).  A page
 // without them joins nothing by itself: whoever opens the link, or whatever

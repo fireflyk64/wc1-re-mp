@@ -24,8 +24,9 @@ const NAMED = { Enter: "enter", Escape: "esc", Tab: "tab", ArrowLeft: "left", Ar
                 ArrowDown: "down", Delete: "delete" };
 
 // send(name, down): a key by its KEY name to the game, false when no game takes keys (what is waiting is dropped)
-// remap(id): another key, label and title for one of the flight's tap buttons in the game that runs, { key, label,
-// title }, or null for the button as it is (TIE Fighter has no navigation map: its Nav button is the lasers' F9)
+// remap(id): another key, label and title for one of the flight's buttons (the taps, and the held Fire, Boost, Speed -
+// and Speed +) in the game that runs, { key, label, title }, { hidden: true } for one the game has no use for, or null
+// for the button as it is (TIE Fighter has no navigation map: its Nav button is the lasers' F9; Raptor's Fire is Ctrl)
 export function initTouch({ send: sendKey, log, inFlight = () => false, steer = () => false, remap = () => null }) {
   const bar = document.getElementById("touch");
   const field = document.getElementById("touchType");
@@ -97,29 +98,58 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
                     "touchend", "touchcancel", "mousedown", "mousemove", "mouseup", "click"])
     bar.addEventListener(ev, (e) => e.stopPropagation());
   bar.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("contextmenu", (e) => {
+    if (document.documentElement.classList.contains("touch-game") && !e.target.closest?.("input, textarea")) e.preventDefault();
+  }, { capture: true });
+  document.addEventListener("selectstart", (e) => {
+    if (document.documentElement.classList.contains("touch-game") && !e.target.closest?.("input, textarea")) e.preventDefault();
+  }, { capture: true });
   for (const b of bar.querySelectorAll("button")) b.addEventListener("pointerdown", (e) => e.preventDefault());
   keysBtn.addEventListener("click", () => {
     if (document.activeElement === field) field.blur();
     else { empty(); field.focus({ preventScroll: true }); }
   });
   document.getElementById("touchEsc").addEventListener("click", () => tap("esc", false));
+  // Invert: the pad's up and down flipped, remembered in this browser (the user, 2026-12-07: "mobile should have a
+  // button to invert the virutla stick too").  Shown in flight; a page without the button (an older one) has none.
+  const INVERT_KEY = "wc:touch:invert";
+  const invertBtn = document.getElementById("touchInvert");
+  let inverted = false;
+  try { inverted = localStorage.getItem(INVERT_KEY) === "1"; } catch (e) { /* this browser keeps nothing */ }
+  const showInvert = () => { if (invertBtn) { invertBtn.classList.toggle("on", inverted); invertBtn.setAttribute("aria-pressed", String(inverted)); } };
+  showInvert();
+  if (invertBtn) invertBtn.addEventListener("click", () => {
+    inverted = !inverted;
+    try { localStorage.setItem(INVERT_KEY, inverted ? "1" : "0"); } catch (e) { /* for this page only */ }
+    showInvert();
+    log(`touch: the steering pad's up and down ${inverted ? "inverted" : "as they were"}`);
+  });
   const TAPS = { touchAuto: "a", touchTgt: "t", touchMissile: "enter", touchComm: "c", touchNav: "n", touchWeapon: "w" };
   for (const [id, name] of Object.entries(TAPS))
     document.getElementById(id).addEventListener("click", () => tap((remap(id) || {}).key || name, false));
-  // the tap buttons as the game that runs has them: its own label and title, or the page's
+  // (the roll buttons: data-game-only, no key of their own: shown only for a game whose remap gives them one, e.g.
+  // Terminal Velocity's Home and PgUp; a page without them (/rv's game.html) skips them)
+  const HOLDS = { touchFire: "space", touchBurn: "tab", touchSlower: "minus", touchFaster: "equals",
+                  touchRollLeft: "", touchRollRight: "" };
+  // the flight's buttons as the game that runs has them: its own label and title, or the page's; hidden where it has
+  // no use for one
   const asMade = {};
   function relabel() {
-    for (const id of Object.keys(TAPS)) {
+    for (const id of [...Object.keys(TAPS), ...Object.keys(HOLDS)]) {
       const b = document.getElementById(id), r = remap(id);
+      if (!b) continue;
       asMade[id] = asMade[id] || { label: b.textContent, title: b.title };
       b.textContent = (r && r.label) || asMade[id].label;
       b.title = (r && r.title) || asMade[id].title;
+      b.hidden = r ? !!r.hidden || ("gameOnly" in b.dataset && !r.key) : "gameOnly" in b.dataset;
     }
   }
 
   const holds = new Map();
-  for (const [id, name] of Object.entries({ touchFire: "space", touchBurn: "tab", touchSlower: "minus", touchFaster: "equals" })) {
+  for (const [id, made] of Object.entries(HOLDS)) {
     const button = document.getElementById(id);
+    if (!button) continue;
+    let name = made;                    // (the key of this press: the game's own when it has another)
     const off = () => {
       if (!holds.has(button)) return;
       const pointer = holds.get(button).pointer;
@@ -134,6 +164,8 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
         if (holds.get(button).pointer === e.pointerId) return;
         off();                          // (held by a touch that is gone, lost: this one takes it)
       }
+      name = (remap(id) || {}).key || made;
+      if (!name) return;
       holds.set(button, { pointer: e.pointerId, off, touch: e.pointerType === "touch" });
       try { button.setPointerCapture(e.pointerId); } catch (err) { /* a pointer the browser no longer has */ }
       button.classList.add("on");
@@ -142,7 +174,10 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
     for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
       button.addEventListener(ev, (e) => { if (holds.get(button)?.pointer === e.pointerId) off(); });
     // Keyboard and assistive-technology activation still make a single press.
-    button.addEventListener("click", (e) => { if (e.detail === 0) tap(name, false); });
+    button.addEventListener("click", (e) => {
+      const key = (remap(id) || {}).key || made;
+      if (e.detail === 0 && key) tap(key, false);
+    });
   }
 
   let flying = false, stickPointer = null, stickTouch = false, sx = 0, sy = 0, frame = null, lastSteer = 0;
@@ -166,7 +201,7 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
     const strength = Math.max(0, Math.min(1, length) - .12) / .88;
     const unit = Math.hypot(x, y) || 1;
     sx = x / unit * strength;
-    sy = y / unit * strength;
+    sy = y / unit * strength * (inverted ? -1 : 1);
     steer(sx, sy);
     lastSteer = performance.now();
   }
@@ -214,9 +249,10 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
       flying = next;
       document.getElementById("touchMovement").hidden = !flying;
       document.getElementById("touchFlight").hidden = !flying;
+      if (invertBtn) invertBtn.hidden = !flying;
       bar.classList.toggle("in-flight", flying);
       bar.closest("#screen").classList.toggle("touch-flight", flying);
-      document.documentElement.classList.toggle("touch-flying", flying);      // (touch.css: no selecting round the picture)
+      document.documentElement.classList.toggle("touch-flying", flying);      // (touch.css: nothing on the page selectable)
       if (flying) { relabel(); steer(0, 0); }
     }
     // Some games recenter their mouse driver; maintain a held deflection without synthesizing mouse buttons.
@@ -246,6 +282,10 @@ export function initTouch({ send: sendKey, log, inFlight = () => false, steer = 
     // while a game runs, on a screen with touch
     show(on) {
       bar.hidden = !(on && touchy());
+      // (a game running on a touch screen: nothing on the page is selected or long-pressed into "Copy" (touch.css,
+      // and the menu below), in its menus too; text boxes keep theirs.  The user, 2026-12-07: "sometimes I get
+      // copy/select... no copy and select should happen in mobile gameplay")
+      document.documentElement.classList.toggle("touch-game", !bar.hidden);
       if (bar.hidden) { cancelAnimationFrame(frame); frame = null; release(); field.blur(); document.documentElement.classList.remove("touch-flying"); }
       else if (frame === null) frame = requestAnimationFrame(update);
       if (on && !bar.hidden) log("touch: left thumb steers; right thumb fires, boosts, adjusts throttle, targets and uses AUTO; KEYS types");
