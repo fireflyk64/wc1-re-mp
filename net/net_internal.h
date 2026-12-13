@@ -6,7 +6,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* WC1's messages; a port of another game builds the shared files with
+ * NET_MESSAGES_H, its own (wc2/wc2.pb.h: WC1's and Wing Commander II's). */
+#ifdef NET_MESSAGES_H
+#include NET_MESSAGES_H
+#else
 #include "net/wc1.pb.h"
+#endif
 
 /* The protocol rev this build speaks (Connect.protocol, Game.protocol). */
 #define NET_PROTOCOL 2

@@ -111,7 +111,7 @@ int SdlNetLobbyStarted(int *series, int *mission)
 
 void SdlNetLobbyNewCode(char *code, size_t size)
 {
-    SDL_snprintf(code, size, "WC1-%04u", (unsigned)(SDL_GetPerformanceCounter() % 10000));
+    SDL_snprintf(code, size, NET_LOBBY_TAG_FORMAT "-%04u", NET_LOBBY_TAG_ARGUMENT (unsigned)(SDL_GetPerformanceCounter() % 10000));
 }
 
 const char *SdlNetHallError(void)
@@ -147,7 +147,7 @@ int SdlNetHallEnter(const char *name)
     pNetHall = wclobby_hall_enter(server != NULL && *server != '\0' ? server
                                                                    : "https://pqrstuvw.xyz/lobbylink",
                                   getenv("WCLOBBY_ORIGIN"), getenv("WCHALL"),
-                                  name != NULL && *name != '\0' ? name : "Pilot", "WC1",
+                                  name != NULL && *name != '\0' ? name : "Pilot", NET_LOBBY_TAG,
                                   szNetHallError, sizeof(szNetHallError));
     if (pNetHall == NULL)
         SdlNetLog(0, "cannot enter the public lobby: %s", szNetHallError);
@@ -209,7 +209,7 @@ void SdlNetHallPoll(void)
 
     if (pNetHall == NULL)
         return;
-    wclobby_hall_set_room(pNetHall, free > 0 ? szNetLobbyRoom : NULL, "wc1", free);
+    wclobby_hall_set_room(pNetHall, free > 0 ? szNetLobbyRoom : NULL, NET_LOBBY_ID, free);
 }
 
 void SdlNetHallAskRooms(void)
@@ -227,7 +227,7 @@ int SdlNetHallTakeRoom(char *code, size_t size, int *freeSeats)
     if (pNetHall == NULL)
         return -1;
     while ((got = wclobby_hall_take_room(pNetHall, code, size, game, sizeof(game), freeSeats)) == 1)
-        if (SDL_strcasecmp(game, "wc1") == 0)
+        if (SDL_strcasecmp(game, NET_LOBBY_ID) == 0)
             return 1;
     return got;
 }
@@ -370,9 +370,9 @@ static void NetLobbyHello(int seat, int reply)
     /* "pw": this game asks for a password; a page whose pilot has typed none
      * shows its box and says so. Which one is never said. */
     SDL_snprintf(json, sizeof(json),
-                 "{\"t\":\"hello\",\"name\":\"%s\",\"flying\":%s,\"reply\":%s,\"game\":\"wc1\","
+                 "{\"t\":\"hello\",\"name\":\"%s\",\"flying\":%s,\"reply\":%s,\"game\":\"" NET_LOBBY_ID_FORMAT "\","
                  "\"build\":\"dev\"%s%s}",
-                 name, bNetLobbyFlying ? "true" : "false", reply ? "true" : "false",
+                 name, bNetLobbyFlying ? "true" : "false", reply ? "true" : "false", NET_LOBBY_ID_ARGUMENT
                  szNetLobbyPassword[0] != '\0' ? ",\"pw\":true" : "", settings);
     if (seat < 0)
         NetLobbySendAll(json);
@@ -684,7 +684,7 @@ void SdlNetLobbyStart(void)
         return;
     bNetLobbyStartSent = 1;
     NetLobbySettings(settings, sizeof(settings));
-    SDL_snprintf(json, sizeof(json), "{\"t\":\"start\",\"game\":\"wc1\",%s}", settings);
+    SDL_snprintf(json, sizeof(json), "{\"t\":\"start\",\"game\":\"" NET_LOBBY_ID_FORMAT "\",%s}", NET_LOBBY_ID_ARGUMENT settings);
     NetLobbySendAll(json);
     NetLobbyLine("%s started the game", szNetLobbyName);
 }

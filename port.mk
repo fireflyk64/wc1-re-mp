@@ -2,9 +2,24 @@
 # Makefile includes it with WC1_MP set to this directory and MODERN_NET=1: the
 # session and its messages, the rooms' libraries, and their checks. The
 # Makefile links MODERN_NET_OBJS, MODERN_NANOPB_OBJS and MODERN_NET_LIBS into
-# the game.
+# the game. wc2-re's Makefile includes it with WC_MP_GAME=wc2 as well, for
+# Wing Commander II's session (wc2/) on the same transport and rooms.
+WC_MP_GAME ?= wc1
 
 # The session, its messages (nanopb encodes them) and the launcher's options.
+ifeq ($(WC_MP_GAME),wc2)
+MODERN_NET_SRCS = \
+	$(WC1_MP)/wc2/chat.c \
+	$(WC1_MP)/wc2/hooks.c \
+	$(WC1_MP)/net/launch.c \
+	$(WC1_MP)/net/link.c \
+	$(WC1_MP)/net/lobby.c \
+	$(WC1_MP)/wc2/replay.c \
+	$(WC1_MP)/wc2/session.c \
+	$(WC1_MP)/net/transport.c \
+	$(WC1_MP)/wc2/wc2.pb.c \
+	$(WC1_MP)/wc2/wire.c
+else
 MODERN_NET_SRCS = \
 	$(WC1_MP)/net/chat.c \
 	$(WC1_MP)/net/hooks.c \
@@ -16,6 +31,7 @@ MODERN_NET_SRCS = \
 	$(WC1_MP)/net/transport.c \
 	$(WC1_MP)/net/wc1.pb.c \
 	$(WC1_MP)/net/wire.c
+endif
 MODERN_NANOPB_SRCS = \
 	$(WC1_MP)/third_party/nanopb/pb_common.c \
 	$(WC1_MP)/third_party/nanopb/pb_decode.c \
@@ -37,6 +53,11 @@ endif
 
 NANOPB_CPPFLAGS = -I$(WC1_MP)/third_party/nanopb -DPB_ENABLE_MALLOC=1
 $(MODERN_NET_OBJS): MODERN_CPPFLAGS += $(NANOPB_CPPFLAGS)
+# The shared files (net/) take WC2's messages and its names on the pages.
+ifeq ($(WC_MP_GAME),wc2)
+$(MODERN_NET_OBJS): MODERN_CPPFLAGS += -DNET_MESSAGES_H='"wc2/wc2.pb.h"' \
+	-DNET_LOBBY_NAMES_H='"wc2/lobby_names.h"'
+endif
 # The fuzzer's way into the session (tests/net_fuzz.c).
 ifeq ($(MODERN_FUZZING),1)
 $(MODERN_NET_OBJS): MODERN_CPPFLAGS += -DSDL_NET_TESTING=1
@@ -126,6 +147,7 @@ NANOPB_GENERATOR ?= nanopb_generator
 .PHONY: net-proto check-net
 net-proto:
 	cd $(WC1_MP)/net && $(NANOPB_GENERATOR) -f wc1.options wc1.proto
+	cd $(WC1_MP)/wc2 && $(NANOPB_GENERATOR) -f wc2.options wc2.proto
 
 NET_CODEC_TEST = $(MODERN_OUT_DIR)/net-codec-test$(MODERN_EXE_SUFFIX)
 $(NET_CODEC_TEST): $(WC1_MP)/tests/codec_test.c $(WC1_MP)/tests/wc1_vectors.h \

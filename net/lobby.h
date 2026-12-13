@@ -12,6 +12,21 @@ extern "C" {
 
 #define SDL_NET_LOBBY_SEATS 8
 
+/* The game's names on the pages: the tag of its room codes ("WC1-4821")
+ * and its id in a room ("wc1"), as text, and as a printf format with its
+ * arguments. WC1's are these; a port of another game builds lobby.c with
+ * NET_LOBBY_NAMES_H, a header giving its own (wc2/lobby_names.h). */
+#ifdef NET_LOBBY_NAMES_H
+#include NET_LOBBY_NAMES_H
+#else
+#define NET_LOBBY_TAG "WC1"
+#define NET_LOBBY_TAG_FORMAT "WC1"
+#define NET_LOBBY_TAG_ARGUMENT
+#define NET_LOBBY_ID "wc1"
+#define NET_LOBBY_ID_FORMAT "wc1"
+#define NET_LOBBY_ID_ARGUMENT
+#endif
+
 typedef struct SdlNetLobbySeat {
     int present;
     int self;
