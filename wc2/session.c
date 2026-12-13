@@ -3646,3 +3646,12 @@ const char *SdlNetLobbyGameId(void)
 {
     return g_nSdlCampaign == 1 ? "wc2so1" : g_nSdlCampaign == 2 ? "wc2so2" : "wc2";
 }
+
+int SdlNetRoomCampaign(const char *code)
+{
+    if (code != NULL && SDL_strncasecmp(code, "SO1-", 4) == 0)
+        return 1;
+    if (code != NULL && SDL_strncasecmp(code, "SO2-", 4) == 0)
+        return 2;
+    return 0;
+}

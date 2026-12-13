@@ -9,6 +9,12 @@
 
 #include <memory>
 
+/* What a room's guest launches when its host starts: WC1's campaign. A port
+ * of another game defines its own (wc2/lobby_names.h: the room's). */
+#ifndef MP_GUEST_LAUNCH
+#define MP_GUEST_LAUNCH SDL_LAUNCHER_CAMPAIGN_WC1, false
+#endif
+
 class LauncherMultiplayer {
 public:
     explicit LauncherMultiplayer(const slint::ComponentHandle<LauncherWindow> &window);

@@ -239,7 +239,7 @@ private:
         // A guest's game starts with the host's, as on dosbox3d's page.
         if (!startHeard && !SdlNetLobbyIsHost() && SdlNetLobbyStarted(&series, &mission)) {
             startHeard = true;
-            window->invoke_launch_requested(SDL_LAUNCHER_CAMPAIGN_WC1, false);
+            window->invoke_launch_requested(MP_GUEST_LAUNCH);
         }
     }
 
