@@ -19,7 +19,8 @@ keeping copies of its own:
 - web/wclobby.js: wclobby's C API in JavaScript (src/wclobby_web.js), for
   the port built for the browser;
 - web/page/: the browser page, dosbox3d's page cut to wc1-re's port
-  (bin/page.py has what is copied and what is changed).
+  (bin/page.py has what is copied and what is changed); web/page-wc2/, the
+  same for wc2-re's port of Wing Commander II (bin/page_wc2.py).
 
 The files are read from the git objects at the given ref, so a dirty
 checkout does not matter. With --check nothing is written and the exit
@@ -38,6 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import page  # noqa: E402
+import page_wc2  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 PROTO_OUT = ROOT / "net/wc1.proto"
@@ -294,11 +296,13 @@ def main():
 
     # The browser's: the rooms' library, and the page.
     if not args.no_page:
-        for rel, data in page.page_files(lambda path: git(repo, "show", f"{commit}:{path}").decode()).items():
+        read = lambda path: git(repo, "show", f"{commit}:{path}").decode()  # noqa: E731
+        wc1 = page.page_files(read)
+        for rel, data in list(wc1.items()) + list(page_wc2.page_files(read, wc1).items()):
             wanted[ROOT / rel] = data
 
     stale = []
-    for out_dir in (WCLOBBY_OUT,) if args.no_page else (WCLOBBY_OUT, ROOT / "web/page"):
+    for out_dir in (WCLOBBY_OUT,) if args.no_page else (WCLOBBY_OUT, ROOT / "web/page", ROOT / "web/page-wc2"):
         if out_dir.exists():
             stale += [p for p in out_dir.rglob("*") if p.is_file() and p not in wanted]
     changed = [p for p, data in sorted(wanted.items())

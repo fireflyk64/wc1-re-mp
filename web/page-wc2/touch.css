@@ -1,0 +1,77 @@
+/* Shared phone controls: below the picture, or at the edges of #screen in fullscreen. */
+#touch { margin-top: 8px; color: var(--green); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+/* While a game runs on a touch screen nothing on the page can be selected or long-pressed into the phone's "Copy"
+   menu: a thumb resting on the status line or the log began a selection, and the phone took the stick's touch away for
+   it (the user, 2026-11-19: "I also saw a "copy text" notice", the stick then stuck); only round the picture in flight
+   until 2026-12-07 ("no copy and select should happen in mobile gameplay").  Text boxes keep their own (touch.js). */
+html.touch-game body, html.touch-game body :not(input):not(textarea) { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#touch[hidden], #touch [hidden] { display: none; }
+#touch button { min-width: 0; min-height: 44px; margin: 0; padding: 6px 8px; font-size: 12px; letter-spacing: 0; touch-action: none; }
+/* Below the picture (a phone without full screen, an iPhone's, upright): the stick first, right under the picture,
+   then Esc, Invert and Keys under the deck (the user, 2026-12-07: "the joystick should swap with the ESC key so it's
+   closer to the picture") */
+#touch { display: flex; flex-direction: column; }
+#touch .touch-tools { order: 2; display: flex; justify-content: flex-start; gap: 6px; margin-top: 8px; }
+#touch .touch-tools button { min-width: 64px; }
+#touch #touchKeys { margin-left: auto; }
+#touch .touch-deck { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+#touch .touch-actions { width: 216px; max-width: 58%; margin-left: auto; container-type: inline-size; }
+#touch .touch-flight { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-bottom: 5px; }
+#touchFire { width: 100%; min-height: 58px !important; font-weight: bold; }
+#touch button.on { background: var(--green); color: #031a0c; border-color: var(--green); }
+#touchStick { position: relative; width: clamp(104px, 29vw, 140px); aspect-ratio: 1; border: 2px solid var(--green);
+  border-radius: 50%; background: #04140e; touch-action: none; overflow: hidden; }
+#touchStick::before { content: ""; position: absolute; inset: 18%; border: 1px solid var(--line); border-radius: 50%; }
+#touchStick::after { content: "TURN"; position: absolute; top: 8px; width: 100%; text-align: center; font: 10px var(--mono); }
+#touchStick.on { border-color: #d6ffe4; }
+#touchKnob { position: absolute; left: calc(50% - 17px); top: calc(50% - 17px); width: 34px; height: 34px;
+  border: 2px solid var(--green); border-radius: 50%; background: #174e34; pointer-events: none; }
+#touchType { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; font-size: 16px; }
+#screen:fullscreen #touch { position: absolute; inset: 0; margin: 0; pointer-events: none; }
+#screen:fullscreen #touch .touch-tools { position: absolute; margin: 0; top: max(8px, env(safe-area-inset-top));
+  left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right)); }
+/* (the deck at the screen's bottom edge, the stick in its corner: the user, "can the joystick be pushed flush with the
+   bottom of the screen") */
+#screen:fullscreen #touch .touch-deck { position: absolute; bottom: env(safe-area-inset-bottom, 0px); align-items: end;
+  left: max(4px, env(safe-area-inset-left)); right: max(4px, env(safe-area-inset-right)); }
+#screen:fullscreen #touch button, #screen:fullscreen #touchStick { pointer-events: auto; }
+#screen:fullscreen #touch .touch-actions { max-width: 46%; }
+@media (max-width: 380px) {
+  #touch .touch-flight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (orientation: landscape) and (max-height: 500px) {
+  #screen:fullscreen #touchStick { width: 116px; }
+  #screen:fullscreen #touch .touch-flight { gap: 4px; }
+}
+/* Phones without the Fullscreen API (an iPhone's), turned on their side in flight: the game fills the window as full
+   screen would, the picture as large as its height allows, and the controls at the window's edges, in the room left
+   and right of the picture, the stick flush in the bottom corner (the user, 2026-12-07: "in landscape mode there's
+   plenty of space left and right of the game for the keys and joystick...would be ncie to have it near the edge").
+   Until then the controls lay over the picture's own edges, under a picture taller than the window.  (html.touch-game:
+   touch.js, a game running on a touch screen) */
+@media (orientation: landscape) and (max-height: 600px) {
+  html.touch-game #screen.touch-flight:not(:fullscreen) { position: fixed; inset: 0; z-index: 1000; width: auto; height: auto;
+    margin: 0; transform: none; background: black; }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #canvas { position: absolute; inset: 0; margin: auto; outline: none;
+    aspect-ratio: auto; object-fit: contain;
+    width: min(100vw, calc(100vh * var(--screen-w, 640) / var(--screen-h, 400)));
+    width: min(100vw, calc(100dvh * var(--screen-w, 640) / var(--screen-h, 400)));
+    height: min(100vh, calc(100vw * var(--screen-h, 400) / var(--screen-w, 640)));
+    height: min(100dvh, calc(100vw * var(--screen-h, 400) / var(--screen-w, 640))); }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch { position: absolute; inset: 0; margin: 0; pointer-events: none; }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch .touch-tools { position: absolute; margin: 0;
+    top: max(4px, env(safe-area-inset-top)); left: max(4px, env(safe-area-inset-left)); right: max(4px, env(safe-area-inset-right)); }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch .touch-deck { position: absolute; align-items: end;
+    bottom: env(safe-area-inset-bottom, 0px); left: max(4px, env(safe-area-inset-left)); right: max(4px, env(safe-area-inset-right)); }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch button,
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touchStick { pointer-events: auto; }
+  /* (the buttons as wide as the room beside the picture, at least two columns of them) */
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch .touch-actions,
+  #screen:fullscreen #touch .touch-actions { width: max(132px, min(216px, calc((100vw - 100vh * var(--screen-w, 640) / var(--screen-h, 400)) / 2 - 8px))); max-width: 46%; }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touchStick { width: 116px; }
+  html.touch-game #screen.touch-flight:not(:fullscreen) #touch .touch-flight { gap: 4px; }
+}
+/* (buttons in two columns where the room beside the picture is narrow) */
+@container (max-width: 200px) {
+  #touch .touch-flight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

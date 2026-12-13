@@ -127,7 +127,7 @@ void SdlNetLobbySetFlying(int flying)
 
 void SdlNetLobbyNewCode(char *code, size_t size)
 {
-    SDL_snprintf(code, size, "WC1-%04d", (int)(SDL_GetTicks() % 10000));
+    SDL_snprintf(code, size, NET_LOBBY_TAG_FORMAT "-%04d", NET_LOBBY_TAG_ARGUMENT (int)(SDL_GetTicks() % 10000));
 }
 
 int SdlNetHallEnter(const char *name)
