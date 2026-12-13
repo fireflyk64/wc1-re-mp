@@ -1,6 +1,8 @@
 /* Chat in flight, as dosbox3d's: 0 opens a line at the foot of the view,
  * Enter sends it and Escape drops it. /rocks, /bumps and /latency change
- * the shared game's settings, on the host. */
+ * the shared game's settings, on the host; /chase lets a drone fly free of
+ * the leader, and back. A drone riding along is the leader's copilot: its
+ * keys move the leader's energy and set its speed. */
 #include "game.h"
 #include "net/net.h"
 #include "wc2/wc2_internal.h"
@@ -58,6 +60,13 @@ static void NetChatCommand(const char *line)
 {
     const char *argument;
 
+    if (NetChatWord(line, "/chase", &argument)) {
+        if (SdlNetRole() == NET_ROLE_CLIENT && SdlNetSeat() == 1)
+            SdlNetToggleChase();
+        else
+            SdlNetNotice("Only a drone flies free");
+        return;
+    }
     if (SdlNetRole() != NET_ROLE_SERVER) {
         SdlNetNotice("Only the host changes that");
         return;
@@ -92,6 +101,55 @@ static void NetChatCommand(const char *line)
     }
 }
 
+/* A drone's keys, riding along (dosbox3d's copilot): Up and Down move the
+ * shields to the rear and the front, the fire key the shields into the
+ * guns, Return the guns into the weaker shield, + and - the cruising
+ * speed. They go to the host, not to this game. */
+int SdlNetCopilotKey(const SDL_Event *event)
+{
+    wcnet_Event *copilot;
+    int action;
+
+    if ((event->type != SDL_KEYDOWN && event->type != SDL_KEYUP) || !SdlNetChasing() ||
+        !SdlNetInFlight())
+        return 0;
+    switch (event->key.keysym.sym) {
+    case SDLK_UP:
+        action = wcnet_Copilot_Action_SHIELDS_TO_REAR;
+        break;
+    case SDLK_DOWN:
+        action = wcnet_Copilot_Action_SHIELDS_TO_FRONT;
+        break;
+    case SDLK_SPACE:
+        action = wcnet_Copilot_Action_SHIELDS_TO_GUNS;
+        break;
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+        action = wcnet_Copilot_Action_GUNS_TO_WEAKEST;
+        break;
+    case SDLK_EQUALS:
+    case SDLK_PLUS:
+    case SDLK_KP_PLUS:
+        action = wcnet_Copilot_Action_SPEED_UP;
+        break;
+    case SDLK_MINUS:
+    case SDLK_KP_MINUS:
+        action = wcnet_Copilot_Action_SPEED_DOWN;
+        break;
+    default:
+        return 0;
+    }
+    if (event->type == SDL_KEYUP || event->key.repeat)
+        return 1;
+    copilot = SdlNetQueueEvent(NULL, NULL);
+    if (copilot != NULL) {
+        copilot->has_copilot = true;
+        copilot->copilot.has_action = true;
+        copilot->copilot.action = (wcnet_Copilot_Action)action;
+    }
+    return 1;
+}
+
 /* Takes the events the chat line is typing; 1 when the game is not to see one. */
 int SdlNetChatEvent(const SDL_Event *event)
 {
@@ -110,7 +168,7 @@ int SdlNetChatEvent(const SDL_Event *event)
             NetChatShow();
             return 1;
         }
-        return 0;
+        return SdlNetCopilotKey(event);
     }
     if (!SdlNetInFlight()) {
         NetChatClose();

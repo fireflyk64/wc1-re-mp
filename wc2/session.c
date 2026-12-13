@@ -67,6 +67,14 @@ typedef char NetEventsFitTheWire[NET_EVENTS_KEPT <= PB_SIZE_MAX ? 1 : -1];
 
 static const int anAllowedIds[NET_ALLOWED_IDS] = { 1, 3 };
 
+/* What a guest is in a mission (Game.seat, dosbox3d's Seat): the
+ * wingman flies a ship of the player's wing; in a mission the story flies
+ * alone the gunner rides in the leader's turrets, or the drone, a ship on
+ * its own machine only, rides behind the leader as its copilot. */
+#define NET_SEAT_WINGMAN 0
+#define NET_SEAT_DRONE 1
+#define NET_SEAT_GUNNER 2
+
 typedef struct NetConfig {
     int enabled;
     int lobby;
@@ -100,6 +108,11 @@ typedef struct NetClient {
     int requestedBriefing;
     int leftThisMission;
     int cameInMission;
+    /* Its seat this mission (Game.seat): NET_SEAT_*. */
+    int seat;
+    int startView;
+    /* A gunner's turret, from its frames (-1: none). */
+    int mannedTurret;
     uint64_t acked;
     uint64_t lastFrame;
     double lastFrameAt;
@@ -237,6 +250,16 @@ static int bNetRestarted;
 static int bNetHaveStartState;
 static wcnet_NetworkMessage stNetStartState;
 static int nNetOwnNet = -1;
+/* Our seat, the player id the host gave us (the same as nNetOwnNet for a
+ * wingman; a gunner and a drone have no ship of their own on the wire),
+ * a gunner's first turret and the frames before it is put there. */
+static int nNetSeat;
+static int nNetPlayerId = -1;
+static int nNetStartView = 3;
+static int nNetSeatFrames = -1;
+/* A drone rides behind the leader (/chase lets it fly free). */
+static int bNetChase = 1;
+
 static int anNetToLocal[NET_SHIP_SLOTS];
 static int abNetHuman[NET_SHIP_SLOTS];
 static uint64_t nNetLastServerFrame;
@@ -264,7 +287,6 @@ static int nNetFlagCount;
 static uint32_t nNetVictoryPlusOne;
 static double afNetFrameTimes[128];
 static int nNetFrameTimeCount;
-static int bNetWarnedProtocol;
 static char szNetHostCallsign[14];
 static int nNetRenamedPilot = -1;
 static char szNetSavedCallsign[20];
@@ -446,6 +468,9 @@ static void NetResetEntities(void)
     }
     if (nNetOwnNet >= 0 && nNetOwnNet < NET_SHIP_SLOTS)
         anNetToLocal[nNetOwnNet] = 0;
+    /* A gunner's ship is the leader's. */
+    if (nNetRole == NET_ROLE_CLIENT && nNetSeat == NET_SEAT_GUNNER)
+        anNetToLocal[0] = 0;
 }
 
 void SdlNetRecordSpawn(int net, int slot)
@@ -486,7 +511,9 @@ static NetClient *NetClientForSlot(int slot)
     if (slot <= 0 || slot >= NET_SHIP_SLOTS)
         return NULL;
     c = &astNetClients[slot];
-    if (c->stream == NULL || !c->greeted || c->leftThisMission)
+    /* A gunner or a drone has no ship: the slot of its id stays the
+     * mission's. */
+    if (c->stream == NULL || !c->greeted || c->leftThisMission || c->seat != NET_SEAT_WINGMAN)
         return NULL;
     return c;
 }
@@ -1044,7 +1071,8 @@ static void NetListHumans(wcnet_Frame *frame, uint32_t *humans, const NetClient 
     for (i = 0; i < NET_SHIP_SLOTS; i++) {
         const NetClient *c = &astNetClients[i];
 
-        if (c->stream != NULL && c->greeted && (c->inMission || c == also))
+        if (c->stream != NULL && c->greeted && c->seat == NET_SEAT_WINGMAN &&
+            (c->inMission || c == also))
             humans[count++] = (uint32_t)i;
     }
     frame->humans = humans;
@@ -1187,11 +1215,141 @@ static void NetMergeClientLocation(int net, uint64_t frameNo, const wcnet_Locati
     astNetClients[net].lastPosition = frameNo;
 }
 
+/* A drone's hand on the leader's ship (dosbox3d's apply_copilot): a fifth
+ * of a shield's full charge a press, as far as the source has it and the
+ * other side can take it; the guns go to 100. The gauges show it. */
+static void NetApplyCopilot(NetClient *c, int action)
+{
+    short *shield = g_aasShipShield[0];
+    const short *most = g_aasShipMaximumShield[0];
+    int guns = g_asShipWeaponEnergy[0];
+    int lump = (most[0] + most[1]) / 10;
+    int moved;
+
+    if (lump < 10)
+        lump = 10;
+    switch (action) {
+    case wcnet_Copilot_Action_SHIELDS_TO_REAR:
+    case wcnet_Copilot_Action_SHIELDS_TO_FRONT: {
+        int from = action == wcnet_Copilot_Action_SHIELDS_TO_REAR ? 0 : 1;
+        int to = 1 - from;
+
+        moved = SDL_min(lump, SDL_min(shield[from], most[to] - shield[to]));
+        if (moved < 0)
+            moved = 0;
+        shield[from] = (short)(shield[from] - moved);
+        shield[to] = (short)(shield[to] + moved);
+        break;
+    }
+    case wcnet_Copilot_Action_SHIELDS_TO_GUNS: {
+        int fromFront;
+        int fromRear;
+
+        moved = SDL_min(lump, SDL_min(100 - guns, shield[0] + shield[1]));
+        if (moved < 0)
+            moved = 0;
+        /* Half from each side; what one cannot give, the other does. */
+        fromFront = SDL_min(shield[0], moved / 2 + (moved & 1));
+        fromRear = SDL_min(shield[1], moved - fromFront);
+        fromFront = moved - fromRear;
+        shield[0] = (short)(shield[0] - fromFront);
+        shield[1] = (short)(shield[1] - fromRear);
+        guns += moved;
+        break;
+    }
+    case wcnet_Copilot_Action_GUNS_TO_WEAKEST: {
+        int to = shield[1] < shield[0] ? 1 : 0;
+
+        moved = SDL_min(lump, SDL_min(guns, most[to] - shield[to]));
+        if (moved < 0)
+            moved = 0;
+        guns -= moved;
+        shield[to] = (short)(shield[to] + moved);
+        break;
+    }
+    case wcnet_Copilot_Action_SPEED_UP:
+    case wcnet_Copilot_Action_SPEED_DOWN:
+        accelerate(action == wcnet_Copilot_Action_SPEED_UP ? 1 : -1);
+        break;
+    default:
+        return;
+    }
+    g_asShipWeaponEnergy[0] = (short)guns;
+    SdlNetLog(2, "copilot %s: action %d: guns %d, shields %d/%d", c->callsign, action, guns,
+              shield[0], shield[1]);
+}
+
+/* A gunner's or a drone's frame: no ship of its own, its ending ends
+ * nothing but its own flight, and what it does is its seat's. */
+static void NetMergeSeatFrame(NetClient *c, int net, const wcnet_Frame *frame)
+{
+    pb_size_t i;
+
+    if (frame->has_player_end) {
+        SdlNetLog(1, "player %d (%s) ended its flight", net,
+                  c->seat == NET_SEAT_DRONE ? "a drone" : "the gunner");
+        c->inMission = 0;
+        c->leftThisMission = 1;
+        c->needsStartState = 0;
+        c->mannedTurret = -1;
+        return;
+    }
+    if (c->seat == NET_SEAT_GUNNER)
+        c->mannedTurret = frame->has_manned_turret ? (int)frame->manned_turret - 1 : -1;
+    for (i = 0; i < frame->event_count && i < NET_FRAME_EVENTS; i++) {
+        const wcnet_Event *event = &frame->event[i];
+
+        if (c->seat == NET_SEAT_GUNNER && event->has_turret)
+            SdlNetFireTurretFor(&event->turret);
+        else if (c->seat == NET_SEAT_DRONE && event->has_copilot && SdlNetInFlight())
+            NetApplyCopilot(c, (int)event->copilot.action);
+    }
+}
+
+/* A turret of the leader's ship that a gunner mans. */
+int SdlNetTurretManned(int turret)
+{
+    int i;
+
+    if (nNetRole != NET_ROLE_SERVER || !bNetInFlight)
+        return 0;
+    for (i = 0; i < NET_SHIP_SLOTS; i++) {
+        const NetClient *c = &astNetClients[i];
+
+        if (c->stream != NULL && c->inMission && c->seat == NET_SEAT_GUNNER &&
+            c->mannedTurret == turret)
+            return 1;
+    }
+    return 0;
+}
+
+/* Our seat, as a guest: NET_SEAT_*. */
+int SdlNetSeat(void)
+{
+    return nNetRole == NET_ROLE_CLIENT ? nNetSeat : NET_SEAT_WINGMAN;
+}
+
+/* A drone rides behind the leader, or flies free (/chase). */
+void SdlNetToggleChase(void)
+{
+    bNetChase = !bNetChase;
+    SdlNetNotice(bNetChase ? "Riding with the leader" : "Flying free");
+}
+
+int SdlNetChasing(void)
+{
+    return nNetRole == NET_ROLE_CLIENT && nNetSeat == NET_SEAT_DRONE && bNetChase;
+}
+
 static void NetMergeClientFrame(int net, const wcnet_Frame *frame, uint64_t frameNo)
 {
     NetClient *c = &astNetClients[net];
     pb_size_t i;
 
+    if (c->seat != NET_SEAT_WINGMAN) {
+        NetMergeSeatFrame(c, net, frame);
+        return;
+    }
     if (frame->has_player_end) {
         int status = frame->player_end.has_state ? frame->player_end.state : 0;
 
@@ -1206,11 +1364,19 @@ static void NetMergeClientFrame(int net, const wcnet_Frame *frame, uint64_t fram
             memcpy(c->objectiveFlags, frame->player_end.objective_flags->bytes,
                    c->objectiveFlagCount);
         }
-        SdlNetLog(1, "player %d ended its flight (%d); ending the mission for everyone",
-                  net, status);
         c->inMission = 0;
         c->leftThisMission = 1;
         c->needsStartState = 0;
+        /* In WC2 a landing is the wingman's own (dosbox3d, 2026-10-14):
+         * its ship leaves our space and we fly on until we land too. */
+        if (status == ARCADE_STATE_LANDED || status == ARCADE_STATE_STRANDED) {
+            SdlNetLog(1, "player %d landed; flying on until we land too", net);
+            if (NetSlotInUse(net) && g_aeObjectClass[net] >= OBJECT_CLASS_SHIP)
+                remove_object((short)net);
+            return;
+        }
+        SdlNetLog(1, "player %d ended its flight (%d); ending the mission for everyone",
+                  net, status);
         g_nArcadeState = status;
         return;
     }
@@ -1561,71 +1727,75 @@ static void NetMoveClient(int from, int to)
     SdlNetLog(1, "player %d takes slot %d", from, to);
 }
 
-/* 1 when the guest at *net has its seat (perhaps at another id), 0 when a
- * ship is being made for it. */
+/* The turrets of the leader's ship, each a gunner's seat. */
+static int NetTurrets(void)
+{
+    return NetSlotInUse(0) ? CountShipCockpitGunDisplays(0) : 0;
+}
+
+static int NetGunnersInMission(const NetClient *except)
+{
+    int n = 0;
+    int i;
+
+    for (i = 0; i < NET_SHIP_SLOTS; i++) {
+        const NetClient *o = &astNetClients[i];
+
+        if (o != except && o->stream != NULL && o->inMission && o->seat == NET_SEAT_GUNNER)
+            n++;
+    }
+    return n;
+}
+
+/* The seat of the guest at *net (dosbox3d's plan_seat): a fighter of the
+ * player's wing no human flies (in a room of two, its own slot's), else a
+ * turret of the leader's ship (the rear first, then the sides), else a
+ * drone. WCSEAT=drone or gunner on the host chooses, for tests. Always 1:
+ * WC2 makes no ship for a seat. */
 static int NetPlanSeat(int *net)
 {
+    static const int views[3] = {3, 1, 2};
+    NetClient *c = &astNetClients[*net];
+    const char *forced = getenv("WCSEAT");
+    int turrets = NetTurrets();
     int seats[NET_SHIP_SLOTS];
     int count;
     int i;
 
-    if (nNetSeats < 3)
-        return 1;
-    count = NetWingSeats(seats);
-    for (i = 0; i < count; i++)
-        if (seats[i] == *net)
-            return 1;
-    for (i = 0; i < count; i++) {
-        if (astNetClients[seats[i]].stream == NULL) {
-            NetMoveClient(*net, seats[i]);
-            *net = seats[i];
-            return 1;
+    c->seat = NET_SEAT_WINGMAN;
+    c->startView = 0;
+    c->mannedTurret = -1;
+    if (forced != NULL && SDL_strcasecmp(forced, "drone") == 0) {
+        c->seat = NET_SEAT_DRONE;
+    } else if (forced != NULL && SDL_strcasecmp(forced, "gunner") == 0 && turrets > 0) {
+        c->seat = NET_SEAT_GUNNER;
+    } else if (nNetSeats < 3) {
+        if (!NetWingFighter(*net))
+            c->seat = turrets > 0 ? NET_SEAT_GUNNER : NET_SEAT_DRONE;
+    } else {
+        count = NetWingSeats(seats);
+        for (i = 0; i < count; i++)
+            if (seats[i] == *net)
+                return 1;
+        for (i = 0; i < count; i++) {
+            if (astNetClients[seats[i]].stream == NULL) {
+                NetMoveClient(*net, seats[i]);
+                *net = seats[i];
+                return 1;
+            }
         }
+        c->seat = turrets > NetGunnersInMission(c) ? NET_SEAT_GUNNER : NET_SEAT_DRONE;
     }
-    if (stNetSeatSpawn.active)
-        return 0;
-    if (!astNetClients[*net].seatSpawnFailed && count > 0 && abNetSpawned[seats[0]]) {
-        stNetSeatSpawn.active = 1;
-        stNetSeatSpawn.forNet = *net;
-        stNetSeatSpawn.missionShip = (int)astNetSpawns[seats[0]].mission_ship_id;
-        stNetSeatSpawn.frames = 0;
-        for (i = 0; i < NET_SHIP_SLOTS; i++)
-            stNetSeatSpawn.before[i] = abNetSpawned[i];
-        SdlNetLog(1, "a seat for player %d: mission ship %d is spawned again", *net,
-                  stNetSeatSpawn.missionShip);
-        SdlNetSpawnAgain(stNetSeatSpawn.missionShip, (int)astNetSpawns[seats[0]].situation_id);
-        return 0;
-    }
+    if (c->seat == NET_SEAT_GUNNER)
+        c->startView = views[NetGunnersInMission(c) % 3];
+    if (c->seat != NET_SEAT_WINGMAN)
+        SdlNetLog(1, "player %d is %s", *net,
+                  c->seat == NET_SEAT_GUNNER ? "the gunner" : "a drone");
     return 1;
 }
 
 static void NetResolveSeatSpawn(void)
 {
-    int slot;
-
-    if (!stNetSeatSpawn.active)
-        return;
-    for (slot = 1; slot < NET_SHIP_SLOTS; slot++) {
-        if (abNetSpawned[slot] && !stNetSeatSpawn.before[slot] &&
-            (int)astNetSpawns[slot].mission_ship_id == stNetSeatSpawn.missionShip &&
-            NetSlotInUse(slot)) {
-            short *offset;
-
-            abNetSeatSlot[slot] = 1;
-            NetParkBeside(slot);
-            /* The seat flies on our other wing. */
-            offset = &g_aShipFormationOffset[slot].x;
-            *offset = (short)(*offset != 0 ? -*offset : 750);
-            SdlNetLog(1, "the seat made for player %d is slot %d", stNetSeatSpawn.forNet, slot);
-            stNetSeatSpawn.active = 0;
-            return;
-        }
-    }
-    if (++stNetSeatSpawn.frames > 3) {
-        SdlNetLog(1, "no ship came of the spawn for player %d's seat", stNetSeatSpawn.forNet);
-        astNetClients[stNetSeatSpawn.forNet].seatSpawnFailed = 1;
-        stNetSeatSpawn.active = 0;
-    }
 }
 
 static int NetPaceFps(void)
@@ -1660,7 +1830,11 @@ static int NetSendStartState(int net)
     msg.has_game = true;
     msg.game.assigned_player_id = (uint32_t)net;
     msg.game.has_seat = true;
-    msg.game.seat = 0;
+    msg.game.seat = (uint32_t)c->seat;
+    if (c->seat == NET_SEAT_GUNNER) {
+        msg.game.has_start_view = true;
+        msg.game.start_view = (uint32_t)c->startView;
+    }
     msg.game.has_fps = true;
     msg.game.fps = (uint32_t)NetPaceFps();
     msg.game.has_protocol = true;
@@ -1671,7 +1845,8 @@ static int NetSendStartState(int net)
     c->stillMs = 0;
     c->holdCheckedAt = 0;
     c->flown = 0;
-    NetTakeStation(net);
+    if (c->seat == NET_SEAT_WINGMAN)
+        NetTakeStation(net);
     msg.game.has_starting_state = true;
     frame = &msg.game.starting_state;
     NetListHumans(frame, humans, c);
@@ -2150,7 +2325,9 @@ static void NetApplyPendingHealth(void)
         int net = astNetPendingHealth[i].net;
         int slot = SdlNetToLocal(net);
 
-        if (slot == NET_INVALID_SLOT || slot == 0 || slot >= NET_SHIP_SLOTS)
+        /* A gunner's slot 0 is the leader's ship, and fares as it does. */
+        if (slot == NET_INVALID_SLOT || (slot == 0 && nNetSeat != NET_SEAT_GUNNER) ||
+            slot >= NET_SHIP_SLOTS)
             continue;
         SdlNetWriteHealth(slot, &astNetPendingHealth[i].health, NetIsHumanNet(net));
     }
@@ -2167,6 +2344,53 @@ static void NetKeepBytes(const pb_bytes_array_t *from, unsigned char *to, size_t
     *have = 1;
     if (count != NULL)
         *count = from->size;
+}
+
+/* A drone's machine has the leader's ship as the player's mission ship a
+ * second time (dosbox3d's HostBodyJob): the game refuses a mission ship
+ * already in a slot, so slot 0's entry is hidden for the call, and the
+ * record's pilot, the player's (6), is an ordinary one's (4) for it. */
+static void NetMakeHostBody(void)
+{
+    int ms = g_13_stMissionHeaderBlock.playerMissionShip;
+    short own;
+    short pilot;
+    int slot;
+
+    if (ms < 0 || ms >= MISSION_SHIP_COUNT)
+        return;
+    own = g_asShipMissionIndex[0];
+    pilot = g_aMissionShips[ms].pilot;
+    g_asShipMissionIndex[0] = -1;
+    if (pilot == 6)
+        g_aMissionShips[ms].pilot = 4;
+    SdlNetSetReplaying(1);
+    slot = init_ship((short)ms, g_nCurrentNavPoint);
+    SdlNetSetReplaying(0);
+    g_aMissionShips[ms].pilot = pilot;
+    g_asShipMissionIndex[0] = own;
+    if (slot > 0 && slot < NET_SHIP_SLOTS && NetSlotInUse(slot)) {
+        anNetToLocal[0] = slot;
+        SdlNetLog(1, "the leader's ship is slot %d here", slot);
+    } else {
+        SdlNetLog(0, "no ship for the leader here (mission ship %d)", ms);
+    }
+}
+
+/* A drone has no place of its own: close behind the leader and below, as
+ * dosbox3d's follow_leader puts it, the leader above the gun sight. In
+ * lengths of the orientation vectors ("up" points down the screen). */
+static void NetFollowLeader(const wcnet_Location *leader)
+{
+    wcnet_Location loc;
+
+    if (!leader->has_pos || !leader->has_fore || !leader->has_up)
+        return;
+    loc = *leader;
+    loc.pos.x = leader->pos.x + leader->up.x * 45 - leader->fore.x * 420;
+    loc.pos.y = leader->pos.y + leader->up.y * 45 - leader->fore.y * 420;
+    loc.pos.z = leader->pos.z + leader->up.z * 45 - leader->fore.z * 420;
+    SdlNetWriteLocation(&loc, 0);
 }
 
 static void NetApplyFrame(const wcnet_Frame *frame, int applyOwnLocation, int applyLoc)
@@ -2221,6 +2445,9 @@ static void NetApplyFrame(const wcnet_Frame *frame, int applyOwnLocation, int ap
         if (!su->has_ship_id)
             continue;
         own = (int)su->ship_id == nNetOwnNet;
+        if (nNetSeat == NET_SEAT_DRONE && su->ship_id == 0 && su->has_loc && applyLoc &&
+            (applyOwnLocation || bNetChase))
+            NetFollowLeader(&su->loc);
         slot = own ? 0 : SdlNetToLocal((int)su->ship_id);
         if (slot == NET_INVALID_SLOT || slot >= NET_SHIP_SLOTS)
             continue;
@@ -2243,12 +2470,18 @@ static void NetApplyStartState(wcnet_NetworkMessage *msg)
 {
     const wcnet_Game *game = &msg->game;
 
-    nNetOwnNet = (int)game->assigned_player_id;
+    nNetPlayerId = (int)game->assigned_player_id;
+    nNetSeat = game->has_seat && (game->seat == NET_SEAT_DRONE || game->seat == NET_SEAT_GUNNER)
+                   ? (int)game->seat : NET_SEAT_WINGMAN;
+    nNetOwnNet = nNetSeat == NET_SEAT_WINGMAN ? nNetPlayerId : -1;
+    nNetStartView = game->has_start_view && game->start_view >= 1 && game->start_view <= 3
+                        ? (int)game->start_view : 3;
+    nNetSeatFrames = nNetSeat == NET_SEAT_GUNNER ? 0 : -1;
     NetResetEntities();
-    if (!game->has_protocol && !bNetWarnedProtocol) {
-        bNetWarnedProtocol = 1;
-        SdlNetNotice("The host's DOSBox predates the hit results: hits may differ");
-    }
+    if (nNetSeat == NET_SEAT_DRONE)
+        NetMakeHostBody();
+    /* (dosbox3d's WC2 sends no protocol number and no hit results: its
+     * hits replay here as the game's own.) */
     if (game->has_starting_state)
         NetApplyFrame(&game->starting_state, 1, 1);
     nNetLastPosition = 0;
@@ -2264,7 +2497,9 @@ static void NetApplyStartState(wcnet_NetworkMessage *msg)
     fNetLastServerFrameMs = -1.0;
     nNetFrameTimeCount = 0;
     SdlNetLinkReset(&stNetServerLink);
-    SdlNetLog(1, "we are player %d; epoch %u frame %llu", nNetOwnNet, nNetEpoch,
+    SdlNetLog(1, "we are player %d%s; epoch %u frame %llu", nNetPlayerId,
+              nNetSeat == NET_SEAT_DRONE ? " (a drone)" : nNetSeat == NET_SEAT_GUNNER ? " (the gunner)" : "",
+              nNetEpoch,
               (unsigned long long)nNetFrameNumber);
 }
 
@@ -2510,12 +2745,41 @@ static int NetWaitStartState(void)
     return bNetHaveStartState;
 }
 
+/* A gunner starts in its turret, a few frames in, when the cockpit is up,
+ * by the call the F2..F4 keys make (dosbox3d's enqueue_gunner_seat). */
+static void NetSitInTurret(int view)
+{
+    SdlNetLog(2, "the gunner takes view %d", view);
+    new_view(view, 0);
+}
+
 static void NetPopulateOwnUpdate(wcnet_NetworkMessage *msg)
 {
-    NetPendingUpdate *u = NetUpdateFor(nNetOwnNet);
+    NetPendingUpdate *u;
     NetHealth health;
 
     (void)msg;
+    if (nNetSeat != NET_SEAT_WINGMAN) {
+        int leader = anNetToLocal[0];
+
+        /* No ship of ours to report. The copilot sees the leader's
+         * readouts: its own ship, the same cockpit, takes the leader's
+         * shields, armour, guns and damage. */
+        if (nNetSeat == NET_SEAT_DRONE && bNetChase && leader > 0 &&
+            leader < NET_SHIP_SLOTS && NetSlotInUse(leader)) {
+            SdlNetReadHealth(leader, &health);
+            SdlNetWriteHealth(0, &health, 1);
+        }
+        if (nNetSeat == NET_SEAT_GUNNER) {
+            if (nNetSeatFrames >= 0 && ++nNetSeatFrames >= 8) {
+                nNetSeatFrames = -1;
+                if (g_nCurrentView != 4)
+                    NetSitInTurret(nNetStartView);
+            }
+        }
+        return;
+    }
+    u = NetUpdateFor(nNetOwnNet);
     if (u == NULL)
         return;
     u->pb.has_loc = true;
@@ -2572,6 +2836,13 @@ static void NetClientFrameTop(void)
     NetPopulateOwnUpdate(&msg);
     now = SdlNetNowMs();
     NetBindFrame(&msg, 0);
+    /* A gunner says which turret it mans: the host's automatic fire leaves
+     * that one to it. */
+    if (nNetSeat == NET_SEAT_GUNNER) {
+        msg.frame.has_manned_turret = true;
+        msg.frame.manned_turret =
+            g_nCurrentView == 4 ? (uint32_t)g_9_nTargetCameraOverlayMode + 1 : 0;
+    }
     msg.frame.has_ack = true;
     msg.frame.ack = nNetLastServerFrame;
     if (nNetLastServerFrame > 0) {
@@ -2588,7 +2859,7 @@ static void NetClientFrameTop(void)
         return;
     }
     NetUnbindFrame(&msg);
-    if (nNetMode == NET_MODE_HIGH) {
+    if (nNetMode == NET_MODE_HIGH && nNetSeat == NET_SEAT_WINGMAN) {
         wcnet_NetworkMessage positions;
         wcnet_ShipUpdate update;
 
@@ -3237,7 +3508,7 @@ void SdlNetSendChat(const char *text)
     msg.chat.callsign = callsign;
     msg.chat.has_ship_id = true;
     if (nNetRole == NET_ROLE_CLIENT) {
-        msg.chat.ship_id = (uint32_t)(nNetOwnNet > 0 ? nNetOwnNet : 0);
+        msg.chat.ship_id = (uint32_t)(nNetPlayerId > 0 ? nNetPlayerId : 0);
         if (!bNetDead && SdlNetSend(pNetServer, &msg) != 0)
             NetDrop("lost the host");
         return;

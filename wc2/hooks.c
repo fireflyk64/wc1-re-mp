@@ -121,6 +121,12 @@ int SdlNetDamage(short attacker, short victim, short *damage, const FixedVector 
     }
     if (SdlNetReplaying() && !bNetApplyingReport)
         return 0;
+    /* A gunner's ship is the leader's, which fares as the host says, and
+     * nothing touches a drone. */
+    if (victim == 0 && SdlNetRole() == NET_ROLE_CLIENT && SdlNetSeat() != 0) {
+        *result = 0;
+        return 1;
+    }
     if (victim == 0 || victim < 0 || victim >= NET_SHIP_SLOTS)
         return 0;
     if (SdlNetRole() == NET_ROLE_CLIENT) {
@@ -258,7 +264,9 @@ int SdlNetFireWeapon(short obj, short weapon, int *result)
     if (NetPassThrough() || !NetHooked() || SdlNetReplaying())
         return 0;
     if (SdlNetRole() == NET_ROLE_CLIENT) {
-        if (obj != 0 || SdlNetCinematic() || SdlNetFreeTemporarySlots() < 5) {
+        /* A gunner fires the turrets, and a drone nothing. */
+        if (obj != 0 || SdlNetSeat() != 0 || SdlNetCinematic() ||
+            SdlNetFreeTemporarySlots() < 5) {
             *result = -1;
             return 1;
         }
@@ -377,10 +385,11 @@ int SdlNetSkipSphereShapes(const MissionNavPoint *navPoint)
     return 0;
 }
 
-/* A human's ship is flown by its human alone. */
+/* A human's ship is flown by its human alone: on a wingman's machine the
+ * host's too, which would fly in formation there. */
 int SdlNetSkipIntelligence(short obj)
 {
-    return NetHooked() && SdlNetRole() == NET_ROLE_SERVER && SdlNetIsRemotePlayerSlot(obj);
+    return NetHooked() && SdlNetIsRemotePlayerSlot(obj);
 }
 
 /* A wingman's ships take their set speed from the host. */
@@ -576,6 +585,88 @@ void SdlNetFrameRules(const char *callsign)
     if (cheat > 0)
         g_bPlayerDamageEnabled = 0;
     NetCapHullTick();
+}
+
+/* A gunner's turret shot: the camera's orientation, its place off the
+ * ship and the barrels, for the host to fire it from its ship (dosbox3d's
+ * Event.turret). The bolts here are for the eye. */
+void SdlNetTurretShot(void)
+{
+    wcnet_Event *event;
+
+    if (!NetHooked() || SdlNetReplaying() || SdlNetRole() != NET_ROLE_CLIENT ||
+        SdlNetSeat() != 2)
+        return;
+    event = SdlNetQueueEvent(NULL, NULL);
+    if (event == NULL)
+        return;
+    event->has_turret = true;
+    event->turret.has_right = true;
+    event->turret.right.x = g_aShipRightVector[EYE_OBJECT].x;
+    event->turret.right.y = g_aShipRightVector[EYE_OBJECT].y;
+    event->turret.right.z = g_aShipRightVector[EYE_OBJECT].z;
+    event->turret.has_up = true;
+    event->turret.up.x = g_aShipUpVector[EYE_OBJECT].x;
+    event->turret.up.y = g_aShipUpVector[EYE_OBJECT].y;
+    event->turret.up.z = g_aShipUpVector[EYE_OBJECT].z;
+    event->turret.has_fore = true;
+    event->turret.fore.x = g_aShipForwardVector[EYE_OBJECT].x;
+    event->turret.fore.y = g_aShipForwardVector[EYE_OBJECT].y;
+    event->turret.fore.z = g_aShipForwardVector[EYE_OBJECT].z;
+    event->turret.has_offset = true;
+    event->turret.offset.x = g_aShipPosition[EYE_OBJECT].x - g_aShipPosition[0].x;
+    event->turret.offset.y = g_aShipPosition[EYE_OBJECT].y - g_aShipPosition[0].y;
+    event->turret.offset.z = g_aShipPosition[EYE_OBJECT].z - g_aShipPosition[0].z;
+    event->turret.has_barrels = true;
+    event->turret.barrels = (uint32_t)g_8_nGunDisplaySlot;
+}
+
+/* The host fires a gunner's shot from its own ship: the camera stands
+ * where the gunner's stood, with energy and no cooldown, for the call, and
+ * the host's own are put back. The bolts and their hits are the host's
+ * ship's. */
+void SdlNetFireTurretFor(const wcnet_TurretFire *shot)
+{
+    FixedVector right = g_aShipRightVector[EYE_OBJECT];
+    FixedVector up = g_aShipUpVector[EYE_OBJECT];
+    FixedVector fore = g_aShipForwardVector[EYE_OBJECT];
+    FixedVector position = g_aShipPosition[EYE_OBJECT];
+    short barrels = g_8_nGunDisplaySlot;
+    short energy = g_1_nGunShowEnergyPercent;
+    short *cooldown = SdlTargetCameraGunCooldown();
+    short savedCooldown = *cooldown;
+
+    if (!NetHooked() || !NetInUse(0) || !shot->has_right || !shot->has_up || !shot->has_fore ||
+        shot->barrels > 1)
+        return;
+    g_aShipRightVector[EYE_OBJECT].x = shot->right.x;
+    g_aShipRightVector[EYE_OBJECT].y = shot->right.y;
+    g_aShipRightVector[EYE_OBJECT].z = shot->right.z;
+    g_aShipUpVector[EYE_OBJECT].x = shot->up.x;
+    g_aShipUpVector[EYE_OBJECT].y = shot->up.y;
+    g_aShipUpVector[EYE_OBJECT].z = shot->up.z;
+    g_aShipForwardVector[EYE_OBJECT].x = shot->fore.x;
+    g_aShipForwardVector[EYE_OBJECT].y = shot->fore.y;
+    g_aShipForwardVector[EYE_OBJECT].z = shot->fore.z;
+    g_aShipPosition[EYE_OBJECT] = g_aShipPosition[0];
+    if (shot->has_offset) {
+        g_aShipPosition[EYE_OBJECT].x += shot->offset.x;
+        g_aShipPosition[EYE_OBJECT].y += shot->offset.y;
+        g_aShipPosition[EYE_OBJECT].z += shot->offset.z;
+    }
+    g_8_nGunDisplaySlot = (short)shot->barrels;
+    g_1_nGunShowEnergyPercent = 100;
+    *cooldown = 0;
+    SdlNetSetReplaying(1);
+    FireTargetCameraGuns();
+    SdlNetSetReplaying(0);
+    g_aShipRightVector[EYE_OBJECT] = right;
+    g_aShipUpVector[EYE_OBJECT] = up;
+    g_aShipForwardVector[EYE_OBJECT] = fore;
+    g_aShipPosition[EYE_OBJECT] = position;
+    g_8_nGunDisplaySlot = barrels;
+    g_1_nGunShowEnergyPercent = energy;
+    *cooldown = savedCooldown;
 }
 
 /* The stealth fighters' cloaks are the host's AI's: its calls go to the

@@ -11,6 +11,8 @@ static int bNetLoadingShipTypes;
 static int bNetCinematic;
 static int bNetFlyByPlayed;
 static int bNetDecided;
+/* A gunner's turret view when the host's autopilot began (-1: none). */
+static int nNetTurretView = -1;
 
 int SdlNetHoldingExplosions(void)
 {
@@ -486,7 +488,18 @@ static void NetReplayAutopilot(const wcnet_AutoPilotEvent *autopilot)
     bNetCinematic = 1;
     if (autopilot->finish_camera) {
         visit_the_cinema(0, 0, 0);
+        /* An autopilot puts every view back to the pilot's: a gunner sits in
+         * its turret again, by the call its F2..F4 key makes. */
+        if (nNetTurretView > 0 && SdlNetSeat() == 2)
+            new_view(nNetTurretView, 0);
+        nNetTurretView = -1;
     } else {
+        /* The views of a Broadsword's turrets 0, 1 and 2: F4, F2, F3. */
+        static const int views[3] = {3, 2, 1};
+
+        nNetTurretView = g_nCurrentView == 4 && g_9_nTargetCameraOverlayMode >= 0 &&
+                                 g_9_nTargetCameraOverlayMode < 3
+                             ? views[g_9_nTargetCameraOverlayMode] : -1;
         bNetFlyByPlayed = 1;
         visit_the_cinema((int)autopilot->cam_ship_type, (int)autopilot->cam_mode,
                          (short)frames);
