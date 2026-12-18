@@ -7,7 +7,11 @@
 
 const char *SdlNetLobbyTag(void);
 const char *SdlNetLobbyGameId(void);
-/* The campaign a room's code names: 0 WC2, 1 SO1, 2 SO2. */
+/* The campaign a launch plays (0 WC2, 1 SO1, 2 SO2), as the launcher
+ * chose it, for the names above before the game selects it. */
+void SdlNetLobbySetCampaign(int campaign);
+/* The campaign a guest launches in a room: the one its host's start names,
+ * else the one its code's tag does. 0 WC2, 1 SO1, 2 SO2. */
 int SdlNetRoomCampaign(const char *code);
 
 #define NET_LOBBY_TAG SdlNetLobbyTag()

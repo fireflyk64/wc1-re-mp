@@ -149,13 +149,25 @@ net-proto:
 	cd $(WC1_MP)/net && $(NANOPB_GENERATOR) -f wc1.options wc1.proto
 	cd $(WC1_MP)/wc2 && $(NANOPB_GENERATOR) -f wc2.options wc2.proto
 
+# The codec check is the game's: WC1's messages (net/wc1.proto) against
+# tests/wc1_vectors.h, or with WC_MP_GAME=wc2 Wing Commander II's
+# (wc2/wc2.proto) against tests/wc2_vectors.h.
+ifeq ($(WC_MP_GAME),wc2)
+NET_CODEC_PROTO = $(WC1_MP)/wc2/wc2
+NET_CODEC_VECTORS = $(WC1_MP)/tests/wc2_vectors.h
+NET_CODEC_FLAGS = -DNET_CODEC_WC2
+else
+NET_CODEC_PROTO = $(WC1_MP)/net/wc1
+NET_CODEC_VECTORS = $(WC1_MP)/tests/wc1_vectors.h
+NET_CODEC_FLAGS =
+endif
 NET_CODEC_TEST = $(MODERN_OUT_DIR)/net-codec-test$(MODERN_EXE_SUFFIX)
-$(NET_CODEC_TEST): $(WC1_MP)/tests/codec_test.c $(WC1_MP)/tests/wc1_vectors.h \
-		$(WC1_MP)/net/wc1.pb.c $(WC1_MP)/net/wc1.pb.h $(MODERN_NANOPB_SRCS)
+$(NET_CODEC_TEST): $(WC1_MP)/tests/codec_test.c $(NET_CODEC_VECTORS) \
+		$(NET_CODEC_PROTO).pb.c $(NET_CODEC_PROTO).pb.h $(MODERN_NANOPB_SRCS) $(WC1_MP)/port.mk
 	@mkdir -p $(dir $@)
-	$(MODERN_CC) -std=c11 -Wall -Wextra $(NANOPB_CPPFLAGS) -I$(WC1_MP) \
+	$(MODERN_CC) -std=c11 -Wall -Wextra $(NANOPB_CPPFLAGS) -I$(WC1_MP) $(NET_CODEC_FLAGS) \
 		$(MODERN_SANITIZER_FLAGS) $(WC1_MP)/tests/codec_test.c \
-		$(WC1_MP)/net/wc1.pb.c $(MODERN_NANOPB_SRCS) -o $@
+		$(NET_CODEC_PROTO).pb.c $(MODERN_NANOPB_SRCS) -o $@
 
 check-net: $(NET_CODEC_TEST)
 	$(NET_CODEC_TEST)

@@ -3169,19 +3169,63 @@ static void NetServerFlyMission(void)
             NetSendBriefing(i);
 }
 
+/* Whether a host's campaign record is one this game can run on, before it
+ * replaces ours: ours in shape (its length, the length its first word gives
+ * and the campaign's slot), and the values the engine trusts. Thirty-two
+ * pilots, or InitializeCampaignConstellationState stops the game (error 018);
+ * an arcade state the campaign loop knows; and the chalkboard's cockpit
+ * (options.v00 has three, three pictures each) and its wipe (0 to 9: another
+ * never finishes). NULL when it is, else why not. */
+static const char *NetCampaignRecordProblem(const unsigned char *bytes, size_t size)
+{
+    CampaignGlobals theirs;
+    size_t ours = NetCampaignRecordSize();
+    int cockpit;
+    int wipe;
+
+    if (ours == 0 || size != ours)
+        return "its campaign record is not the size of ours";
+    memcpy(&theirs, bytes, sizeof(theirs));
+    if (theirs.wordCount != g_pCampaignGlobals->wordCount)
+        return "its campaign record gives another length";
+    if (theirs.campaignSlot != g_pCampaignGlobals->campaignSlot)
+        return "its campaign record is another campaign's";
+    if (theirs.pilotCount != 32)
+        return "its campaign record has not 32 pilots";
+    if (theirs.arcadeState < ARCADE_STATE_FLYING || theirs.arcadeState > ARCADE_STATE_QUIT)
+        return "its campaign record has no valid flight outcome";
+    cockpit = theirs.field_0e & 0xff;
+    wipe = theirs.field_0e >> 8;
+    if (cockpit > 2 || wipe < 0 || wipe > 9)
+        return "its campaign record has no valid chalkboard";
+    return NULL;
+}
+
 /* The host's briefing: its mission and its campaign record, which a
  * wingman takes over whole, so that its briefing, its mission and what it
- * finds in them are the host's (dosbox3d's). 0 when this campaign has no
- * such mission. */
-static int NetTakeBriefing(const wcnet_ServerSendBriefingStart *briefing)
+ * finds in them are the host's (dosbox3d's). Everything is checked before
+ * any of it is taken: NULL when it was, else why it was refused, and the
+ * game is left as it was. */
+static const char *NetTakeBriefing(const wcnet_ServerSendBriefingStart *briefing)
 {
     const pb_bytes_array_t *record = briefing->campaign_state;
     size_t ours = NetCampaignRecordSize();
+    const char *problem = NULL;
 
     if (!NetMissionExists(briefing->series_id, briefing->mission_id)) {
         SdlNetLog(0, "the host flies series %u mission %u, which this campaign has not",
                   (unsigned)briefing->series_id, (unsigned)briefing->mission_id);
-        return 0;
+        return "the host's mission is not one of this campaign's";
+    }
+    /* A record of another length is not taken (the game's own stays, as
+     * when the host sends none); one of ours that the engine could not run
+     * on refuses the briefing. */
+    if (g_pCampaignGlobals != NULL && record != NULL && ours > 0 && record->size == ours) {
+        problem = NetCampaignRecordProblem(record->bytes, record->size);
+        if (problem != NULL) {
+            SdlNetLog(0, "the host's campaign record is refused: %s", problem);
+            return "the host's campaign record is not one this game can fly";
+        }
     }
     if (briefing->has_rocks)
         nNetRocks = (int)briefing->rocks;
@@ -3190,11 +3234,8 @@ static int NetTakeBriefing(const wcnet_ServerSendBriefingStart *briefing)
     bNetHasTree = 0;
     bNetHasFlags = 0;
     if (g_pCampaignGlobals == NULL)
-        return 1;
-    /* The record's first word is its own length, by which the next record
-     * is measured: one of another length is not taken. */
-    if (record != NULL && ours > 0 && record->size == ours &&
-        memcmp(record->bytes, g_pCampaignGlobals, 2) == 0) {
+        return NULL;
+    if (record != NULL && ours > 0 && record->size == ours) {
         memcpy(g_pCampaignGlobals, record->bytes, ours);
         SdlNetLog(1, "took over the host's campaign record");
     } else if (record != NULL) {
@@ -3205,12 +3246,13 @@ static int NetTakeBriefing(const wcnet_ServerSendBriefingStart *briefing)
     g_pCampaignGlobals->mission = (short)briefing->mission_id;
     SdlNetLog(1, "the host flies series %d mission %d", g_pCampaignGlobals->series,
               g_pCampaignGlobals->mission);
-    return 1;
+    return NULL;
 }
 
 static void NetClientFlyMission(void)
 {
     wcnet_NetworkMessage msg;
+    const char *refused;
 
     SdlNetLobbySetFlying(1);
     bNetWithinBriefedMission = 1;
@@ -3246,9 +3288,11 @@ static void NetClientFlyMission(void)
     NetHideWait();
     nNetEpoch = msg.epoch;
     nNetFrameNumber = msg.frame_number;
-    if (!NetTakeBriefing(&msg.briefing_start))
-        NetDrop("the host's mission is not one of this campaign's");
+    refused = NetTakeBriefing(&msg.briefing_start);
     SdlNetFreeMessage(&msg);
+    /* The game flies on alone, its own campaign untouched. */
+    if (refused != NULL)
+        NetDrop(refused);
 }
 
 /* "Fly mission" in the barracks, before the briefing: where the players
@@ -3600,15 +3644,10 @@ void SdlNetTestMessage(wcnet_NetworkMessage *msg)
         }
         return;
     }
-    if (msg->has_briefing_start) {
-        int series = stCampaignState.currentSeries;
-        int mission = stCampaignState.currentMission;
-
-        /* The flight in progress stays the harness's. */
+    /* The harness loads the campaign record for a briefing, as the barracks
+     * has it, and gives it to the engine after (tests/wc2_net_fuzz.c). */
+    if (msg->has_briefing_start)
         NetTakeBriefing(&msg->briefing_start);
-        stCampaignState.currentSeries = (signed char)series;
-        stCampaignState.currentMission = (signed char)mission;
-    }
     if (msg->has_game)
         NetApplyStartState(msg);
     if (msg->has_frame) {
@@ -3636,19 +3675,47 @@ void SdlNetTestEnd(void)
 #endif
 
 /* The campaign's names on the pages (wc2/lobby_names.h), as dosbox3d's
- * page has them: WC2, SO1, SO2. */
+ * page has them: WC2, SO1, SO2. The launcher names the one a launch plays
+ * before the game selects it (SdlNetLobbySetCampaign), so that the room's
+ * start says it. */
+static int nNetLobbyCampaign = -1;
+
+static int NetLobbyCampaign(void)
+{
+    return nNetLobbyCampaign >= 0 ? nNetLobbyCampaign : g_nSdlCampaign;
+}
+
+void SdlNetLobbySetCampaign(int campaign)
+{
+    nNetLobbyCampaign = campaign >= 0 && campaign <= 2 ? campaign : -1;
+}
+
 const char *SdlNetLobbyTag(void)
 {
-    return g_nSdlCampaign == 1 ? "SO1" : g_nSdlCampaign == 2 ? "SO2" : "WC2";
+    const int campaign = NetLobbyCampaign();
+
+    return campaign == 1 ? "SO1" : campaign == 2 ? "SO2" : "WC2";
 }
 
 const char *SdlNetLobbyGameId(void)
 {
-    return g_nSdlCampaign == 1 ? "wc2so1" : g_nSdlCampaign == 2 ? "wc2so2" : "wc2";
+    const int campaign = NetLobbyCampaign();
+
+    return campaign == 1 ? "wc2so1" : campaign == 2 ? "wc2so2" : "wc2";
 }
 
+/* The host's start names its campaign; a room code's tag is the campaign
+ * its host had when it made the code, which the host may have changed. */
 int SdlNetRoomCampaign(const char *code)
 {
+    const char *game = SdlNetLobbyStartedGame();
+
+    if (SDL_strcasecmp(game, "wc2so1") == 0)
+        return 1;
+    if (SDL_strcasecmp(game, "wc2so2") == 0)
+        return 2;
+    if (SDL_strcasecmp(game, "wc2") == 0)
+        return 0;
     if (code != NULL && SDL_strncasecmp(code, "SO1-", 4) == 0)
         return 1;
     if (code != NULL && SDL_strncasecmp(code, "SO2-", 4) == 0)
