@@ -1,0 +1,50 @@
+# Wing Commander II's messages (wc2/wc2.proto) in protobuf text format, one
+# after each `## name [foreign]` line, as tests/wc1_samples.txt has WC1's.
+# bin/sync-wcnet.py encodes them with protoc against dosbox3d's full
+# wc.proto into wc2_vectors.h. A foreign message carries fields WC2's port
+# does not keep: it must decode, and need not encode the same.
+
+## connect
+connect { callsign: "Maniac" protocol: 2 }
+
+## briefing_request
+start_briefing_req { }
+
+## briefing_start
+epoch: 3 frame_number: 41 briefing_start { mission_id: 2 mission_tree_progress: "\001\000\002" series_id: 3 rocks: 1 wing_bumps: 1 campaign_state: "\020\000\000\000\003\000\002\000\000\000\000\000\000\000\001\012\000\000\001\000\000\000\000\000\000\000\000\000\040\000\377\377" }
+
+## foreign_briefing foreign
+briefing_start { mission_id: 0 series_id: 1 campaign_state: "\020\000" mission_ship_table: "\001\002\003" nav_point_table: "\004\005" player_mission_ship: 1 }
+
+## start_view
+epoch: 1 frame_number: 7 game { assigned_player_id: 1 seat: 1 fps: 30 start_view: 3 protocol: 2 starting_state { rocks: 1 wing_bumps: 1 humans: 0 humans: 1 } }
+
+## turret
+frame { event { turret { right { x: 256 y: 0 z: 0 } up { x: 0 y: -181 z: 181 } fore { x: 0 y: 181 z: 181 } offset { x: -12 y: 3 z: 40 } barrels: 1 } } manned_turret: 2 ack: 9 }
+
+## cloak
+frame { event { cloak { ship_id: 5 on: true } } event { cloak { ship_id: 6 on: false } } }
+
+## copilot
+frame { event { copilot { action: GUNS_TO_WEAKEST } } event { copilot { action: SPEED_DOWN } } fps: 30 }
+
+## scene
+epoch: 2 in_flight_scene { scene: 3 }
+
+## mission_end
+epoch: 2 frame { mission_end { game_update: EndCarrier mission_tree_progress: "\001\001" victory_points_plus_one: 5 campaign_state: "\020\000\000\000\003\000\003\000" landed_on_plus_one: 2 objective_flags: "\001\000\002" } }
+
+## player_end
+frame { player_end { state: EndEject objective_flags: "\001" } }
+
+## presence
+presence { player: 1 paused: true callsign: "Hobbes" }
+
+## foreign_presence foreign
+presence { player: 1 place: 2 briefed: true paused: false callsign: "Hobbes" }
+
+## foreign_restart foreign
+epoch: 4 restart_choice: 2
+
+## foreign_update foreign
+frame { update { ship_id: 3 cloak: 1 loc { pos { x: 5 y: 6 z: 7 } } } }

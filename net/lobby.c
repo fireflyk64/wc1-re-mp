@@ -45,6 +45,8 @@ static int nNetLobbySeries;
 static int nNetLobbyMission;
 static int bNetLobbyStarted;
 static int bNetLobbyStartSent;
+/* The game the host's start names ("wc2so1"), "" before it or without one. */
+static char szNetLobbyStartedGame[32];
 static int bNetLobbyFlying;
 static char szNetLobbyRoom[80];
 /* The password this pilot's game flies with; whether one was set for the
@@ -107,6 +109,11 @@ int SdlNetLobbyStarted(int *series, int *mission)
     *series = nNetLobbySeries;
     *mission = nNetLobbyMission;
     return 1;
+}
+
+const char *SdlNetLobbyStartedGame(void)
+{
+    return bNetLobbyStarted ? szNetLobbyStartedGame : "";
 }
 
 void SdlNetLobbyNewCode(char *code, size_t size)
@@ -424,6 +431,7 @@ int SdlNetLobbyJoin(const char *room, const char *name)
         anNetLobbyGen[i] = 0;
     bNetLobbyStarted = 0;
     bNetLobbyStartSent = 0;
+    szNetLobbyStartedGame[0] = '\0';
     nNetLobbyHostPassword = -1;
     bNetLobbyRefused = 0;
     if (!bNetLobbyPasswordSet)
@@ -596,6 +604,8 @@ static void NetLobbyMessage(int from, const char *json)
             SdlNetLobbySetMission(series, number);
         else
             SdlNetLobbySetMission(0, 0);
+        if (!NetJsonString(json, "game", szNetLobbyStartedGame, sizeof(szNetLobbyStartedGame)))
+            szNetLobbyStartedGame[0] = '\0';
         bNetLobbyStarted = 1;
         if (seat != NULL)
             seat->flying = 1;

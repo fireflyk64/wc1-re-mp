@@ -120,6 +120,11 @@ int SdlNetLobbyStarted(int *series, int *mission)
     return 0;
 }
 
+const char *SdlNetLobbyStartedGame(void)
+{
+    return "";
+}
+
 void SdlNetLobbySetFlying(int flying)
 {
     (void)flying;

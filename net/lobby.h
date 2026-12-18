@@ -76,6 +76,9 @@ void SdlNetLobbyStart(void);
 /* A guest: 1 once the host started, with its mission (series 0: from the
  * barracks). */
 int SdlNetLobbyStarted(int *series, int *mission);
+/* A guest: the game the host's start named, its id in a room ("wc1",
+ * "wc2so1"), or "" before the start or when it named none. */
+const char *SdlNetLobbyStartedGame(void);
 void SdlNetLobbySetFlying(int flying);
 /* A room code the browser pages show as a link: "WC1-" and four digits. */
 void SdlNetLobbyNewCode(char *code, size_t size);
